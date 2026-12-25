@@ -89,7 +89,7 @@ export default function PoolDetail({
   }, [load]);
 
   useEffect(() => {
-    const t = setInterval(load, 5000);
+    const t = setInterval(load, 15000);
     return () => clearInterval(t);
   }, [load]);
 
@@ -180,6 +180,11 @@ export default function PoolDetail({
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
+                {pool.ride_mode === "DRIVER_RIDE" && (
+                  <span className="badge bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200/80">
+                    Driver ride
+                  </span>
+                )}
                 <span className="badge bg-slate-100 text-slate-700">
                   <pType.Icon size={11} /> {pType.label}
                 </span>
@@ -552,7 +557,14 @@ export default function PoolDetail({
       {/* Member Workspace: Live Chat + Safety & Ride Controls */}
       {pool.is_member && (
         <div className="space-y-4">
-          <ChatPanel poolId={poolId} meId={me.id} />
+          <ChatPanel
+            poolId={poolId}
+            meId={me.id}
+            onPoolEvent={() => {
+              load();
+              onChanged();
+            }}
+          />
 
           <div className="card space-y-3 p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -564,23 +576,6 @@ export default function PoolDetail({
               <button className="btn-danger" onClick={() => setSosModal(true)}>
                 <AlertTriangle size={14} /> Trigger SOS
               </button>
-
-              {pool.flight_number && (
-                <button
-                  className="btn-ghost"
-                  disabled={busyKey === "flight"}
-                  onClick={() =>
-                    act(
-                      "flight",
-                      () => api(`/pools/${poolId}/flight-delay`, { body: {} }),
-                      "Flight delay simulated",
-                      "Pickup window shifted and riders notified."
-                    )
-                  }
-                >
-                  <Plane size={14} className="text-sky-600" /> Simulate flight delay
-                </button>
-              )}
 
               {pool.is_creator &&
                 ["OPEN", "LOCKED", "PENDING_APPROVAL"].includes(pool.status) &&

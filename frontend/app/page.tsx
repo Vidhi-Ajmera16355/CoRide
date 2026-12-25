@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeftRight,
@@ -11,9 +12,11 @@ import {
   Plane,
   Plus,
   Search,
+  Shield,
   ShieldAlert,
   Sparkles,
   Star,
+  User,
   Users,
   Wallet,
 } from "lucide-react";
@@ -21,6 +24,7 @@ import { api, getToken, PLACES, rupees, setToken } from "@/lib/api";
 import AuthCard from "@/components/AuthCard";
 import CreatePoolForm from "@/components/CreatePoolForm";
 import PoolDetail from "@/components/PoolDetail";
+import ProfilePanel from "@/components/ProfilePanel";
 import WalletPanel from "@/components/WalletPanel";
 import {
   Avatar,
@@ -41,7 +45,7 @@ const POOL_TYPE_FILTERS = [
   { value: "OUTSTATION", label: "Outstation" },
 ];
 
-type TabKey = "browse" | "mine" | "create" | "wallet";
+type TabKey = "browse" | "mine" | "create" | "wallet" | "profile";
 
 function PoolCard({
   p,
@@ -115,8 +119,8 @@ function PoolCard({
 
       {/* Pills */}
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
-        <span className="badge bg-slate-100 text-slate-700">
-          <pt.Icon size={10} /> {pt.label}
+        <span className={`badge ${p.ride_mode === "DRIVER_RIDE" ? "bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200/80" : "bg-slate-100 text-slate-700"}`}>
+          <pt.Icon size={10} /> {p.ride_mode === "DRIVER_RIDE" ? "Driver ride" : pt.label}
         </span>
         <span className={`badge ${pol.cls}`}>
           <pol.Icon size={10} /> {pol.label}
@@ -169,6 +173,8 @@ export default function Home() {
   const [search, setSearch] = useState({ pickup: "Koramangala 4th Block", drop: "KIA Terminal 1", pool_type: "" });
   const [searched, setSearched] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [kycOpen, setKycOpen] = useState(false);
+  const [kycForm, setKycForm] = useState({ gender: "FEMALE", document_type: "GOVT_ID", document_data: "" });
   const detailRef = useRef<HTMLDivElement>(null);
   const toast = useToast();
 
@@ -233,14 +239,19 @@ export default function Home() {
     }
   };
 
-  const verify = async (gender: string) => {
+  const submitKyc = async () => {
+    if (kycForm.document_data.trim().length < 16) {
+      toast.error("ID document required", "Upload an ID image/PDF or enter a valid document reference.");
+      return;
+    }
     setVerifying(true);
     try {
-      await api("/kyc/verify", { body: { gender } });
-      toast.success("KYC verified!", `Gender-specific pools for ${gender} unlocked.`);
+      await api("/kyc/submit", { body: kycForm });
+      toast.success("KYC submitted for admin review", "Gender-restricted pools remain locked until approved.");
+      setKycOpen(false);
       await loadMe();
     } catch (e: any) {
-      toast.error("Verification failed", e.message);
+      toast.error("Submission failed", e.message);
     } finally {
       setVerifying(false);
     }
@@ -285,6 +296,7 @@ export default function Home() {
     { key: "mine", label: "My Rides", Icon: Users, count: mine.length },
     { key: "create", label: "Host", Icon: Plus },
     { key: "wallet", label: "Wallet", Icon: Wallet },
+    { key: "profile", label: "Profile", Icon: User },
   ];
 
   return (
@@ -345,9 +357,20 @@ export default function Home() {
             })}
           </nav>
 
-          {/* Profile */}
-          <div className="flex items-center gap-2.5">
-            <div className="flex items-center gap-2 rounded-full border border-slate-200/80 bg-white py-1 pl-1 pr-3 shadow-sm">
+          {/* Profile & Dashboard Switcher */}
+          <div className="flex items-center gap-2">
+            <Link href="/driver" className="btn-ghost hidden px-3 py-1.5 text-xs sm:inline-flex">
+              <Car size={13} className="text-brand-600" /> Driver
+            </Link>
+            {me.role === "ADMIN" && (
+              <Link href="/admin" className="btn-ghost hidden px-3 py-1.5 text-xs sm:inline-flex">
+                <Shield size={13} className="text-rose-600" /> Admin
+              </Link>
+            )}
+            <button
+              onClick={() => setTab("profile")}
+              className="flex items-center gap-2 rounded-full border border-slate-200/80 bg-white py-1 pl-1 pr-3 shadow-sm transition hover:border-brand-300"
+            >
               <Avatar name={me.full_name} size="sm" className="h-7 w-7 text-[11px]" />
               <div className="hidden text-left sm:block">
                 <div className="text-xs font-bold leading-none text-ink-900">{me.full_name}</div>
@@ -363,7 +386,7 @@ export default function Home() {
                   )}
                 </div>
               </div>
-            </div>
+            </button>
             <button
               className="btn-ghost h-9 w-9 rounded-full p-0"
               title="Sign out"
@@ -396,33 +419,78 @@ export default function Home() {
           ))}
         </div>
 
-        {/* KYC Prompt Banner */}
+        {/* KYC Verification Banner */}
         <AnimatePresence>
           {!me.kyc_verified && (
             <motion.div
               initial={{ opacity: 0, y: -10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, height: 0 }}
-              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-gradient-to-r from-amber-50 via-amber-50/70 to-white p-4 shadow-sm"
+              className="mb-5 rounded-2xl border border-amber-200 bg-gradient-to-r from-amber-50 via-amber-50/70 to-white p-4 shadow-sm"
             >
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
-                  <ShieldAlert size={18} />
-                </div>
-                <div>
-                  <div className="text-sm font-bold text-amber-950">Complete quick mock KYC</div>
-                  <div className="text-xs text-amber-800/80">
-                    Unlocks gender-isolated pools (Women-only / Men-only). Only a SHA-256 hash is stored.
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+                    <ShieldAlert size={18} />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-amber-950">
+                      {me.kyc_status === "PENDING"
+                        ? "Verification pending admin review"
+                        : me.kyc_status === "REJECTED"
+                        ? "Verification rejected — please resubmit"
+                        : "Identity verification required for restricted pools"}
+                    </div>
+                    <div className="text-xs text-amber-800/80">
+                      Women-only and Men-only rides remain locked until an admin reviews your ID. Documents are deleted after review.
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div className="flex gap-2">
-                {["FEMALE", "MALE", "OTHER"].map((g) => (
-                  <button key={g} disabled={verifying} className="btn-ghost py-1.5 text-xs" onClick={() => verify(g)}>
-                    {g}
+                {me.kyc_status !== "PENDING" && (
+                  <button className="btn-dark py-1.5 text-xs" onClick={() => setKycOpen((v) => !v)}>
+                    {kycOpen ? "Close" : "Submit ID for review"}
                   </button>
-                ))}
+                )}
               </div>
+
+              {kycOpen && me.kyc_status !== "PENDING" && (
+                <div className="mt-3 grid gap-2.5 border-t border-amber-200/70 pt-3 sm:grid-cols-4">
+                  <select
+                    className="input bg-white text-xs"
+                    value={kycForm.gender}
+                    onChange={(e) => setKycForm({ ...kycForm, gender: e.target.value })}
+                  >
+                    <option value="FEMALE">Female</option>
+                    <option value="MALE">Male</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                  <select
+                    className="input bg-white text-xs"
+                    value={kycForm.document_type}
+                    onChange={(e) => setKycForm({ ...kycForm, document_type: e.target.value })}
+                  >
+                    <option value="GOVT_ID">Govt ID</option>
+                    <option value="AADHAAR">Aadhaar</option>
+                    <option value="PASSPORT">Passport</option>
+                    <option value="DRIVING_LICENSE">Driving License</option>
+                  </select>
+                  <input
+                    type="file"
+                    accept="image/*,.pdf"
+                    className="input bg-white text-xs file:mr-2 file:rounded-lg file:border-0 file:bg-slate-100 file:px-2 file:py-1 file:text-xs file:font-semibold"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => setKycForm((f) => ({ ...f, document_data: String(reader.result || "") }));
+                      reader.readAsDataURL(file);
+                    }}
+                  />
+                  <button className="btn-primary text-xs" disabled={verifying} onClick={submitKyc}>
+                    {verifying ? "Submitting..." : "Submit for review"}
+                  </button>
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -471,6 +539,8 @@ export default function Home() {
                   loadPools();
                 }}
               />
+            ) : tab === "profile" ? (
+              <ProfilePanel me={me} onSaved={loadMe} />
             ) : tab === "wallet" ? (
               <WalletPanel
                 onOpenPool={(id) => {

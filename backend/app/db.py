@@ -51,10 +51,27 @@ class InMemoryRedis:
 
     def __init__(self) -> None:
         self._locks: dict[str, tuple[str, float]] = {}
+        self._counters: dict[str, tuple[int, float]] = {}
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, str]]]] = {}
         self._stream_seq = 0
 
     async def ping(self) -> bool:
+        return True
+
+    async def incr(self, key: str) -> int:
+        now = time.monotonic()
+        val, exp = self._counters.get(key, (0, float("inf")))
+        if exp <= now:
+            val, exp = 0, float("inf")
+        val += 1
+        self._counters[key] = (val, exp)
+        return val
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        if key not in self._counters:
+            return False
+        val, _ = self._counters[key]
+        self._counters[key] = (val, time.monotonic() + seconds)
         return True
 
     async def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
@@ -144,10 +161,10 @@ async def connect(retries: int = 12) -> None:
         database = mongo_client["coride"]
     log.info("connected to mongodb database=%s", database.name)
 
-    if settings.redis_url.startswith("memory://"):
+    if not settings.redis_url or settings.redis_url.startswith("memory://"):
         redis = InMemoryRedis()
         redis_mode = "memory"
-        log.warning("using in-memory Redis shim (REDIS_URL=%s)", settings.redis_url)
+        log.info("using built-in in-memory pub/sub & locks (MongoDB-only mode)")
         return
 
     client = aioredis.from_url(
@@ -213,6 +230,9 @@ async def ensure_schema() -> None:
     await database["ledger_transactions"].create_index([("pool_id", ASCENDING), ("user_id", ASCENDING)])
 
     await database["chat_messages"].create_index([("pool_id", ASCENDING), ("created_at", ASCENDING)])
+    await database["chat_reads"].create_index(
+        [("pool_id", ASCENDING), ("user_id", ASCENDING)], unique=True
+    )
 
     await database["safety_events"].create_index([("share_token", ASCENDING)], unique=True)
     await database["safety_events"].create_index([("pool_id", ASCENDING)])

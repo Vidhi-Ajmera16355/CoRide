@@ -78,11 +78,6 @@ export default function Track() {
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-600" />
                     Auto-updating every 3s
                   </span>
-                  {t?.mock && (
-                    <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
-                      SIMULATED GPS
-                    </span>
-                  )}
                 </div>
               </div>
             </div>

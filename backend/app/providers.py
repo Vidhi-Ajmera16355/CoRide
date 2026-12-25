@@ -1,4 +1,4 @@
-"""Local, zero-cost mock adapters: routing, flights, UPI ledger, KYC."""
+"""Core domain helpers: routing math, immutable fare ledger, and admin-reviewed KYC."""
 import hashlib
 import math
 import uuid
@@ -12,8 +12,8 @@ AVG_SPEED_KMH = 28.0
 MAX_DETOUR_MINS = 15.0
 
 
-class MockRoutingProvider:
-    """Offline Haversine distance + detour ETA calculator (28 km/h average)."""
+class RoutingMath:
+    """Offline Haversine distance + detour ETA helper (used alongside OSRM road routing)."""
 
     @staticmethod
     def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -36,8 +36,6 @@ class MockRoutingProvider:
         req_pickup: tuple[float, float],
         req_drop: Optional[tuple[float, float]] = None,
     ) -> float:
-        """Extra minutes for the route pool_pickup -> req_pickup -> pool_drop (-> req_drop)
-        compared with the direct pool_pickup -> pool_drop trip."""
         h = cls.haversine_km
         direct = h(*pool_pickup, *pool_drop)
         via = h(*pool_pickup, *req_pickup) + h(*req_pickup, *pool_drop)
@@ -50,40 +48,11 @@ class MockRoutingProvider:
     def within_cap(detour_mins: float) -> bool:
         return detour_mins <= MAX_DETOUR_MINS
 
-    @staticmethod
-    def interpolate(a: tuple[float, float], b: tuple[float, float], t: float) -> tuple[float, float]:
-        t = max(0.0, min(1.0, t))
-        return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
 
-
-class MockFlightProvider:
-    """Local flight simulator."""
-
-    FLIGHTS = {
-        "6E-214": {"airline": "IndiGo", "route": "BLR-DEL", "terminal": "T1"},
-        "AI-505": {"airline": "Air India", "route": "BLR-BOM", "terminal": "T2"},
-        "UK-812": {"airline": "Vistara", "route": "BLR-HYD", "terminal": "T2"},
-    }
-    DELAY_STEPS = [15, 30, 45, 60, 90]
-
-    @classmethod
-    def lookup(cls, flight_number: str) -> Optional[dict]:
-        info = cls.FLIGHTS.get(flight_number.upper())
-        return {"flight_number": flight_number.upper(), **info} if info else None
-
-    @classmethod
-    def simulate_delay(cls, current_delay: int) -> int:
-        """Demo behaviour: each simulated delay event pushes the flight to the next step."""
-        for step in cls.DELAY_STEPS:
-            if step > current_delay:
-                return step
-        return cls.DELAY_STEPS[-1]
-
-
-class MockUpiLedgerProvider:
+class LedgerService:
     """Append-only, idempotent ledger on MongoDB. All amounts are integer paise."""
 
-    TYPES = ("PRE_AUTH_HOLD", "CAPTURE", "REFUND", "PLATFORM_FEE")
+    TYPES = ("PRE_AUTH_HOLD", "CAPTURE", "REFUND", "PLATFORM_FEE", "CASH_PAYMENT", "UPI_PAYMENT")
 
     @classmethod
     async def record(
@@ -113,30 +82,41 @@ class MockUpiLedgerProvider:
             })
             return True
         except DuplicateKeyError:
-            return False  # duplicate request, safely ignored
+            return False
 
 
-class MockKycProvider:
-    """Stores only a SHA-256 token hash, status and verified gender - never raw KYC data."""
+class KycService:
+    """Admin-reviewed KYC. Stores ID document temporarily until review, then deletes it."""
 
     @staticmethod
     def hash_token(token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()
 
     @classmethod
-    async def verify(
-        cls, database, user_id: str, gender: str, document_token: str
+    async def submit(
+        cls,
+        database,
+        user_id: str,
+        requested_gender: str,
+        document_type: str,
+        document_data: str,
     ) -> dict:
         now = datetime.now(timezone.utc)
-        h = cls.hash_token(document_token or f"mock-kyc-{user_id}")
+        doc_hash = cls.hash_token(f"{user_id}:{document_type}:{document_data[:64]}")
         doc = await database["kyc_verifications"].find_one_and_update(
             {"user_id": str(user_id)},
             {
                 "$set": {
-                    "status": "VERIFIED",
-                    "verified_gender": gender,
-                    "kyc_token_hash": h,
-                    "verified_at": now,
+                    "status": "PENDING",
+                    "requested_gender": requested_gender,
+                    "verified_gender": None,
+                    "document_type": document_type,
+                    "document_data": document_data,
+                    "kyc_token_hash": doc_hash,
+                    "submitted_at": now,
+                    "reviewed_at": None,
+                    "reviewed_by": None,
+                    "review_notes": None,
                     "updated_at": now,
                 },
                 "$setOnInsert": {"_id": str(uuid.uuid4()), "user_id": str(user_id)},
@@ -146,6 +126,40 @@ class MockKycProvider:
         )
         return {
             "status": doc["status"],
-            "verified_gender": doc["verified_gender"],
-            "verified_at": doc["verified_at"],
+            "requested_gender": doc["requested_gender"],
+            "submitted_at": doc["submitted_at"],
         }
+
+    @classmethod
+    async def review(
+        cls,
+        database,
+        user_id: str,
+        reviewer_id: str,
+        approve: bool,
+        notes: Optional[str] = None,
+    ) -> Optional[dict]:
+        now = datetime.now(timezone.utc)
+        existing = await database["kyc_verifications"].find_one({"user_id": str(user_id)})
+        if not existing:
+            return None
+        new_status = "VERIFIED" if approve else "REJECTED"
+        verified_gender = existing.get("requested_gender") if approve else None
+        doc = await database["kyc_verifications"].find_one_and_update(
+            {"user_id": str(user_id)},
+            {
+                "$set": {
+                    "status": new_status,
+                    "verified_gender": verified_gender,
+                    "verified_at": now if approve else None,
+                    "reviewed_at": now,
+                    "reviewed_by": str(reviewer_id),
+                    "review_notes": notes,
+                    "updated_at": now,
+                },
+                # Delete uploaded ID document immediately after admin review
+                "$unset": {"document_data": ""},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return doc

@@ -18,20 +18,23 @@ from pymongo.errors import DuplicateKeyError
 
 from . import db
 from .config import settings
-from .events import emit
+from .events import emit, notify_pool
 from .providers import (
     MAX_DETOUR_MINS,
-    MockFlightProvider,
-    MockKycProvider,
-    MockRoutingProvider as Routing,
-    MockUpiLedgerProvider as Ledger,
+    KycService,
+    LedgerService as Ledger,
+    RoutingMath as Routing,
 )
+from .rate_limit import rate_limit
 from .security import create_token, decode_token, hash_password, mask_phone, verify_password
+from .ws_manager import hub
 
 log = logging.getLogger("coride.api")
 logging.basicConfig(level=logging.INFO)
 
 PoolType = Literal["AIRPORT_DROP", "AIRPORT_PICKUP", "CITY_CORRIDOR", "OUTSTATION"]
+RideMode = Literal["CAB_POOL", "DRIVER_RIDE"]
+RoleMode = Literal["PASSENGER", "DRIVER"]
 GenderPolicy = Literal["OPEN", "WOMEN_ONLY", "MEN_ONLY"]
 POLICY_GENDER = {"WOMEN_ONLY": "FEMALE", "MEN_ONLY": "MALE"}
 OPEN_STATUSES = ["OPEN", "PENDING_APPROVAL"]
@@ -58,9 +61,6 @@ def _point_latlng(geom: dict) -> tuple[float, float]:
 async def lifespan(app: FastAPI):
     await db.connect()
     await db.ensure_schema()
-    from .seed import run_seed
-
-    await run_seed()
     yield
     await db.close()
 
@@ -94,6 +94,12 @@ async def _user_with_kyc(user_id: str) -> Optional[dict]:
         "avatar_url": u.get("avatar_url"),
         "avg_rating": float(u.get("avg_rating", 5.0)),
         "completed_trips": int(u.get("completed_trips", 0)),
+        "city": u.get("city"),
+        "emergency_contact": u.get("emergency_contact"),
+        "role_mode": u.get("role_mode", "PASSENGER"),
+        "vehicle": u.get("vehicle"),
+        "role": u.get("role", "USER"),
+        "is_blocked": bool(u.get("is_blocked", False)),
         "kyc_status": k["status"] if k else None,
         "verified_gender": k.get("verified_gender") if k else None,
     }
@@ -109,7 +115,15 @@ async def current_user(creds: Optional[HTTPAuthorizationCredentials] = Depends(b
     u = await _user_with_kyc(uid)
     if not u:
         raise HTTPException(401, "Unknown user")
+    if u.get("is_blocked"):
+        raise HTTPException(403, "Account suspended")
     return u
+
+
+async def require_admin(user: dict = Depends(current_user)) -> dict:
+    if user.get("role") != "ADMIN":
+        raise HTTPException(403, "Admin privileges required")
+    return user
 
 
 def own_profile(u: dict) -> dict:
@@ -141,9 +155,16 @@ async def _users_map(user_ids: list[str]) -> tuple[dict[str, dict], dict[str, di
 
 def pool_public(doc: dict, creator: Optional[dict], creator_kyc: Optional[dict]) -> dict:
     free = doc["occupied_seats"] < doc["max_seats"]
+    ride_mode = doc.get("ride_mode", "CAB_POOL")
+    projected = (
+        doc["per_seat_fare_paise"]
+        if ride_mode == "DRIVER_RIDE" and free
+        else (doc["base_cab_fare_paise"] // (doc["occupied_seats"] + 1) if free else None)
+    )
     return {
         "id": doc["_id"],
         "creator_id": doc["creator_id"],
+        "ride_mode": ride_mode,
         "pool_type": doc["pool_type"],
         "gender_policy": doc["gender_policy"],
         "status": doc["status"],
@@ -159,14 +180,13 @@ def pool_public(doc: dict, creator: Optional[dict], creator_kyc: Optional[dict])
         "occupied_seats": doc["occupied_seats"],
         "base_cab_fare_paise": doc["base_cab_fare_paise"],
         "per_seat_fare_paise": doc["per_seat_fare_paise"],
+        "vehicle": doc.get("vehicle"),
         "version": doc.get("version", 1),
         "creator_name": creator["full_name"] if creator else "Unknown",
         "creator_org": creator.get("org_badge") if creator else None,
         "creator_rating": float(creator.get("avg_rating", 5.0)) if creator else 5.0,
         "creator_kyc_verified": bool(creator_kyc and creator_kyc.get("status") == "VERIFIED"),
-        "projected_per_seat_paise": (
-            doc["base_cab_fare_paise"] // (doc["occupied_seats"] + 1) if free else None
-        ),
+        "projected_per_seat_paise": projected,
     }
 
 
@@ -231,9 +251,15 @@ class LoginIn(BaseModel):
     password: str
 
 
-class KycIn(BaseModel):
+class KycSubmitIn(BaseModel):
     gender: Literal["FEMALE", "MALE", "OTHER"]
-    document_token: Optional[str] = Field(default=None, max_length=256)
+    document_type: Literal["AADHAAR", "PASSPORT", "DRIVING_LICENSE", "GOVT_ID"] = "GOVT_ID"
+    document_data: str = Field(min_length=16, max_length=2_000_000)
+
+
+class KycReviewIn(BaseModel):
+    approve: bool
+    notes: Optional[str] = Field(default=None, max_length=500)
 
 
 class LatLng(BaseModel):
@@ -241,7 +267,30 @@ class LatLng(BaseModel):
     lng: float = Field(ge=-180, le=180)
 
 
+class VehicleIn(BaseModel):
+    make_model: str = Field(min_length=2, max_length=80)
+    plate_number: str = Field(min_length=4, max_length=24)
+    color: Optional[str] = Field(default=None, max_length=32)
+    seat_capacity: int = Field(default=4, ge=1, le=6)
+
+
+class ProfileUpdateIn(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    bio: Optional[str] = Field(default=None, max_length=280)
+    org_badge: Optional[str] = Field(default=None, max_length=60)
+    city: Optional[str] = Field(default=None, max_length=80)
+    emergency_contact: Optional[str] = Field(default=None, max_length=40)
+    role_mode: Optional[RoleMode] = None
+    vehicle: Optional[VehicleIn] = None
+
+
+class BlockUserIn(BaseModel):
+    blocked: bool
+
+
 class PoolCreateIn(BaseModel):
+    ride_mode: RideMode = "CAB_POOL"
     pool_type: PoolType
     gender_policy: GenderPolicy = "OPEN"
     pickup_neighborhood: str = Field(min_length=1, max_length=120)
@@ -251,7 +300,7 @@ class PoolCreateIn(BaseModel):
     window_start: datetime
     window_end: datetime
     flight_number: Optional[str] = Field(default=None, max_length=12)
-    max_seats: int = Field(ge=2, le=6)
+    max_seats: int = Field(ge=1, le=6)
     base_cab_fare_paise: int = Field(gt=0)
 
 
@@ -296,11 +345,12 @@ async def health():
     }
 
 
-@app.post("/auth/register", status_code=201)
+@app.post("/auth/register", status_code=201, dependencies=[Depends(rate_limit("auth_register", 10, 60))])
 async def register(body: RegisterIn):
     email = body.email.lower()
     now = _utcnow()
     uid = str(uuid.uuid4())
+    role = "ADMIN" if email in settings.admin_emails else "USER"
     try:
         await db.database["users"].insert_one({
             "_id": uid,
@@ -310,9 +360,15 @@ async def register(body: RegisterIn):
             "phone_masked": mask_phone(body.phone),
             "bio": body.bio,
             "org_badge": body.org_badge,
+            "city": None,
+            "emergency_contact": None,
             "avatar_url": None,
             "avg_rating": 5.0,
             "completed_trips": 0,
+            "role_mode": "PASSENGER",
+            "vehicle": None,
+            "role": role,
+            "is_blocked": False,
             "created_at": now,
             "updated_at": now,
         })
@@ -321,11 +377,18 @@ async def register(body: RegisterIn):
     return {"access_token": create_token(uid), "token_type": "bearer"}
 
 
-@app.post("/auth/login")
+@app.post("/auth/login", dependencies=[Depends(rate_limit("auth_login", 15, 60))])
 async def login(body: LoginIn):
-    row = await db.database["users"].find_one({"email": body.email.lower()}, {"_id": 1, "password_hash": 1})
+    email = body.email.lower()
+    row = await db.database["users"].find_one(
+        {"email": email}, {"_id": 1, "password_hash": 1, "is_blocked": 1, "role": 1}
+    )
     if not row or not verify_password(body.password, row["password_hash"]):
         raise HTTPException(401, "Invalid credentials")
+    if row.get("is_blocked"):
+        raise HTTPException(403, "Account suspended")
+    if email in settings.admin_emails and row.get("role") != "ADMIN":
+        await db.database["users"].update_one({"_id": row["_id"]}, {"$set": {"role": "ADMIN"}})
     return {"access_token": create_token(row["_id"]), "token_type": "bearer"}
 
 
@@ -334,18 +397,156 @@ async def me(user: dict = Depends(current_user)):
     return own_profile(user)
 
 
-@app.post("/kyc/verify")
-async def kyc_verify(body: KycIn, user: dict = Depends(current_user)):
-    res = await MockKycProvider.verify(db.database, user["id"], body.gender, body.document_token or "")
-    return {"status": res["status"], "verified_gender": res["verified_gender"]}
+@app.patch("/me")
+async def update_me(body: ProfileUpdateIn, user: dict = Depends(current_user)):
+    updates: dict = {"updated_at": _utcnow()}
+    if body.full_name is not None:
+        updates["full_name"] = body.full_name.strip()
+    if body.phone is not None:
+        updates["phone_masked"] = mask_phone(body.phone)
+    if body.bio is not None:
+        updates["bio"] = body.bio.strip() or None
+    if body.org_badge is not None:
+        updates["org_badge"] = body.org_badge.strip() or None
+    if body.city is not None:
+        updates["city"] = body.city.strip() or None
+    if body.emergency_contact is not None:
+        updates["emergency_contact"] = body.emergency_contact.strip() or None
+    if body.vehicle is not None:
+        updates["vehicle"] = body.vehicle.model_dump()
+    if body.role_mode is not None:
+        next_vehicle = updates.get("vehicle") if "vehicle" in updates else user.get("vehicle")
+        if body.role_mode == "DRIVER" and not next_vehicle:
+            raise HTTPException(422, "Add vehicle details before switching to Driver mode")
+        updates["role_mode"] = body.role_mode
+
+    await db.database["users"].update_one({"_id": user["id"]}, {"$set": updates})
+    return own_profile(await _user_with_kyc(user["id"]))
 
 
-@app.get("/flights/{flight_number}")
-async def flight_lookup(flight_number: str):
-    info = MockFlightProvider.lookup(flight_number)
-    if not info:
-        raise HTTPException(404, "Unknown flight (try 6E-214, AI-505, UK-812)")
-    return info
+@app.post("/kyc/submit", status_code=202, dependencies=[Depends(rate_limit("kyc_submit", 5, 300))])
+async def kyc_submit(body: KycSubmitIn, user: dict = Depends(current_user)):
+    """Submit ID document for admin review. Never self-approves gender."""
+    return await KycService.submit(
+        db.database, user["id"], body.gender, body.document_type, body.document_data
+    )
+
+
+@app.get("/kyc/status")
+async def kyc_status(user: dict = Depends(current_user)):
+    doc = await db.database["kyc_verifications"].find_one(
+        {"user_id": user["id"]}, {"document_data": 0}
+    )
+    if not doc:
+        return {"status": "NOT_SUBMITTED", "verified_gender": None}
+    return {
+        "status": doc["status"],
+        "requested_gender": doc.get("requested_gender"),
+        "verified_gender": doc.get("verified_gender"),
+        "submitted_at": doc.get("submitted_at"),
+        "reviewed_at": doc.get("reviewed_at"),
+        "review_notes": doc.get("review_notes"),
+    }
+
+
+@app.get("/admin/stats")
+async def admin_stats(admin: dict = Depends(require_admin)):
+    total_users = await db.database["users"].count_documents({})
+    blocked_users = await db.database["users"].count_documents({"is_blocked": True})
+    pending_kyc = await db.database["kyc_verifications"].count_documents({"status": "PENDING"})
+    active_rides = await db.database["ride_pools"].count_documents(
+        {"status": {"$in": ["OPEN", "PENDING_APPROVAL", "LOCKED", "IN_PROGRESS"]}}
+    )
+    return {
+        "total_users": total_users,
+        "blocked_users": blocked_users,
+        "pending_kyc": pending_kyc,
+        "active_rides": active_rides,
+    }
+
+
+@app.get("/admin/kyc/pending")
+async def admin_pending_kyc(admin: dict = Depends(require_admin)):
+    docs = await db.database["kyc_verifications"].find({"status": "PENDING"}).sort("submitted_at", ASCENDING).to_list(100)
+    users, _ = await _users_map([d["user_id"] for d in docs])
+    out = []
+    for d in docs:
+        u = users.get(d["user_id"], {})
+        out.append({
+            "user_id": d["user_id"],
+            "full_name": u.get("full_name", "Unknown"),
+            "email": u.get("email", ""),
+            "requested_gender": d.get("requested_gender"),
+            "document_type": d.get("document_type"),
+            "document_data": d.get("document_data"),
+            "submitted_at": d.get("submitted_at"),
+        })
+    return out
+
+
+@app.post("/admin/kyc/{user_id}/review")
+async def admin_kyc_review(
+    user_id: uuid.UUID,
+    body: KycReviewIn,
+    admin: dict = Depends(require_admin),
+):
+    doc = await KycService.review(db.database, str(user_id), admin["id"], body.approve, body.notes)
+    if not doc:
+        raise HTTPException(404, "No KYC submission found for this user")
+    return {
+        "user_id": str(user_id),
+        "status": doc["status"],
+        "verified_gender": doc.get("verified_gender"),
+        "document_deleted": "document_data" not in doc,
+    }
+
+
+@app.get("/admin/users")
+async def admin_users(admin: dict = Depends(require_admin)):
+    rows = await db.database["users"].find(
+        {}, {"password_hash": 0}
+    ).sort("created_at", DESCENDING).limit(200).to_list(200)
+    _, kycs = await _users_map([r["_id"] for r in rows])
+    return [
+        {
+            "id": r["_id"],
+            "email": r["email"],
+            "full_name": r["full_name"],
+            "role": r.get("role", "USER"),
+            "role_mode": r.get("role_mode", "PASSENGER"),
+            "city": r.get("city"),
+            "is_blocked": bool(r.get("is_blocked", False)),
+            "kyc_status": kycs.get(r["_id"], {}).get("status", "NOT_SUBMITTED"),
+            "verified_gender": kycs.get(r["_id"], {}).get("verified_gender"),
+            "created_at": r.get("created_at"),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/admin/users/{user_id}/block")
+async def admin_block_user(
+    user_id: uuid.UUID,
+    body: BlockUserIn,
+    admin: dict = Depends(require_admin),
+):
+    target = str(user_id)
+    if target == admin["id"]:
+        raise HTTPException(400, "Cannot block your own admin account")
+    row = await db.database["users"].find_one_and_update(
+        {"_id": target},
+        {"$set": {"is_blocked": body.blocked, "updated_at": _utcnow()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not row:
+        raise HTTPException(404, "User not found")
+    return {"id": target, "is_blocked": bool(row.get("is_blocked", False))}
+
+
+@app.get("/admin/rides")
+async def admin_rides(admin: dict = Depends(require_admin)):
+    docs = await db.database["ride_pools"].find({}).sort("created_at", DESCENDING).limit(100).to_list(100)
+    return await _pools_public_list(docs)
 
 
 # --------------------------------------------------------------------------- pools
@@ -405,12 +606,17 @@ async def search_pools(body: SearchIn, user: dict = Depends(current_user)):
     return out
 
 
-@app.post("/pools", status_code=201)
+@app.post("/pools", status_code=201, dependencies=[Depends(rate_limit("pool_create", 10, 60))])
 async def create_pool(body: PoolCreateIn, user: dict = Depends(current_user)):
     ws = _as_utc(body.window_start)
     we = _as_utc(body.window_end)
     if we <= ws:
         raise HTTPException(422, "window_end must be after window_start")
+    if body.ride_mode == "CAB_POOL" and body.max_seats < 2:
+        raise HTTPException(422, "Cab pooling requires at least 2 seats")
+    if body.ride_mode == "DRIVER_RIDE":
+        if user.get("role_mode") != "DRIVER" or not user.get("vehicle"):
+            raise HTTPException(403, "Switch to Driver mode and add vehicle details first")
     if body.gender_policy != "OPEN":
         need = POLICY_GENDER[body.gender_policy]
         if user["kyc_status"] != "VERIFIED" or user["verified_gender"] != need:
@@ -423,13 +629,16 @@ async def create_pool(body: PoolCreateIn, user: dict = Depends(current_user)):
     res = settings.h3_resolution
     pcell = h3.latlng_to_cell(body.pickup.lat, body.pickup.lng, res)
     dcell = h3.latlng_to_cell(body.drop.lat, body.drop.lng, res)
-    per_seat = body.base_cab_fare_paise // 1
+    is_driver = body.ride_mode == "DRIVER_RIDE"
+    per_seat = body.base_cab_fare_paise
+    occupied = 0 if is_driver else 1
     now = _utcnow()
     pid = str(uuid.uuid4())
 
     doc = {
         "_id": pid,
         "creator_id": user["id"],
+        "ride_mode": body.ride_mode,
         "pool_type": body.pool_type,
         "gender_policy": body.gender_policy,
         "status": "OPEN",
@@ -444,9 +653,10 @@ async def create_pool(body: PoolCreateIn, user: dict = Depends(current_user)):
         "flight_number": flight,
         "flight_delay_mins": 0,
         "max_seats": body.max_seats,
-        "occupied_seats": 1,
+        "occupied_seats": occupied,
         "base_cab_fare_paise": body.base_cab_fare_paise,
         "per_seat_fare_paise": per_seat,
+        "vehicle": user.get("vehicle") if is_driver else None,
         "version": 1,
         "created_at": now,
         "updated_at": now,
@@ -458,13 +668,14 @@ async def create_pool(body: PoolCreateIn, user: dict = Depends(current_user)):
         "user_id": user["id"],
         "is_creator": True,
         "exact_pickup_geom": _geojson_point(body.pickup.lat, body.pickup.lng),
-        "seat_count": 1,
+        "seat_count": 0 if is_driver else 1,
         "joined_at": now,
     })
-    await Ledger.record(
-        db.database, pid, user["id"], "PRE_AUTH_HOLD", per_seat, f"hold:{pid}:{user['id']}",
-        {"reason": "creator seat", "per_seat_fare_paise": per_seat},
-    )
+    if not is_driver:
+        await Ledger.record(
+            db.database, pid, user["id"], "PRE_AUTH_HOLD", per_seat, f"hold:{pid}:{user['id']}",
+            {"reason": "creator seat", "per_seat_fare_paise": per_seat},
+        )
     users, kycs = await _users_map([user["id"]])
     return pool_public(doc, users.get(user["id"]), kycs.get(user["id"]))
 
@@ -515,7 +726,7 @@ async def pool_detail(pool_id: uuid.UUID, user: dict = Depends(current_user)):
 # --------------------------------------------------------------------------- join requests
 
 
-@app.post("/pools/{pool_id}/requests", status_code=201)
+@app.post("/pools/{pool_id}/requests", status_code=201, dependencies=[Depends(rate_limit("pool_request", 20, 60))])
 async def create_request(pool_id: uuid.UUID, body: JoinRequestIn, user: dict = Depends(current_user)):
     p = await get_visible_pool(pool_id, user["id"])  # 403 on gender mismatch
     pid = str(pool_id)
@@ -537,7 +748,8 @@ async def create_request(pool_id: uuid.UUID, body: JoinRequestIn, user: dict = D
         raise HTTPException(
             422, f"Detour of {detour} min exceeds the {int(MAX_DETOUR_MINS)}-minute cap"
         )
-    needed = await db.database["pool_members"].count_documents({"pool_id": pid})
+    is_driver_ride = p.get("ride_mode") == "DRIVER_RIDE"
+    needed = 1 if is_driver_ride else await db.database["pool_members"].count_documents({"pool_id": pid})
     now = _utcnow()
     pickup_geom = _geojson_point(body.pickup.lat, body.pickup.lng)
 
@@ -587,6 +799,7 @@ async def create_request(pool_id: uuid.UUID, body: JoinRequestIn, user: dict = D
         "requester_id": user["id"],
         "requester_name": user["full_name"],
     })
+    await notify_pool(pid, "request.created", {"request_id": req_doc["_id"]})
     return {
         "id": req_doc["_id"],
         "status": req_doc["status"],
@@ -642,6 +855,8 @@ async def approve_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict 
         p = await db.database["ride_pools"].find_one({"_id": pid})
         if not p:
             raise HTTPException(404, "Pool not found")
+        if p.get("ride_mode") == "DRIVER_RIDE" and p["creator_id"] != user["id"]:
+            raise HTTPException(403, "Only the driver can approve bookings for this ride")
         if not await db.database["pool_members"].find_one({"pool_id": pid, "user_id": user["id"]}, {"_id": 1}):
             raise HTTPException(403, "Only existing pool members can approve requests")
         req = await db.database["pool_requests"].find_one({"_id": rid, "pool_id": pid})
@@ -673,9 +888,10 @@ async def approve_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict 
             }
 
         # Mutual consent reached: atomically claim the seat on ride_pools first.
+        is_driver_ride = p.get("ride_mode") == "DRIVER_RIDE"
         old_per = p["per_seat_fare_paise"]
         occupied = p["occupied_seats"] + 1
-        new_per = p["base_cab_fare_paise"] // occupied
+        new_per = old_per if is_driver_ride else (p["base_cab_fare_paise"] // occupied)
         new_version = p["version"] + 1
         new_status = "LOCKED" if occupied >= p["max_seats"] else p["status"]
 
@@ -725,7 +941,7 @@ async def approve_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict 
             f"hold:{pid}:{req['requester_id']}",
             {"per_seat_fare_paise": new_per, "occupied_seats": occupied},
         )
-        diff = old_per - new_per
+        diff = 0 if is_driver_ride else (old_per - new_per)
         if diff > 0:
             others = await db.database["pool_members"].find(
                 {"pool_id": pid, "user_id": {"$ne": req["requester_id"]}}, {"user_id": 1}
@@ -747,6 +963,7 @@ async def approve_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict 
     finally:
         await lock_release(key, token)
     await emit("pool.member.approved", joined)
+    await notify_pool(pid, "member.approved", joined)
     return {"status": "APPROVED", **joined}
 
 
@@ -759,6 +976,7 @@ async def reject_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict =
     )
     if not row:
         raise HTTPException(409, "Request is not pending")
+    await notify_pool(str(pool_id), "request.rejected", {"request_id": str(request_id)})
     return {"status": "REJECTED"}
 
 
@@ -770,48 +988,11 @@ async def cancel_request(pool_id: uuid.UUID, request_id: uuid.UUID, user: dict =
     )
     if not row:
         raise HTTPException(409, "No pending request of yours with that id")
+    await notify_pool(str(pool_id), "request.cancelled", {"request_id": str(request_id)})
     return {"status": "CANCELLED"}
 
 
-# --------------------------------------------------------------------------- flights, lifecycle
-
-
-@app.post("/pools/{pool_id}/flight-delay")
-async def flight_delay(pool_id: uuid.UUID, body: FlightDelayIn, user: dict = Depends(current_user)):
-    await require_member(pool_id, user["id"])
-    pid = str(pool_id)
-    p = await db.database["ride_pools"].find_one({"_id": pid})
-    if not p or not p.get("flight_number"):
-        raise HTTPException(400, "This pool has no flight number")
-    new_delay = (
-        body.delay_mins
-        if body.delay_mins is not None
-        else MockFlightProvider.simulate_delay(p.get("flight_delay_mins", 0))
-    )
-    shift = timedelta(minutes=new_delay - p.get("flight_delay_mins", 0))
-    new_ws = p["window_start"] + shift
-    new_we = p["window_end"] + shift
-    await db.database["ride_pools"].update_one(
-        {"_id": pid},
-        {
-            "$set": {
-                "flight_delay_mins": new_delay,
-                "window_start": new_ws,
-                "window_end": new_we,
-                "updated_at": _utcnow(),
-            },
-            "$inc": {"version": 1},
-        },
-    )
-    result = {
-        "pool_id": pid,
-        "flight_number": p["flight_number"],
-        "window_start": new_ws,
-        "window_end": new_we,
-        "flight_delay_mins": new_delay,
-    }
-    await emit("flight.delayed", result)
-    return result
+# --------------------------------------------------------------------------- lifecycle
 
 
 @app.post("/pools/{pool_id}/start")
@@ -819,17 +1000,20 @@ async def start_pool(pool_id: uuid.UUID, user: dict = Depends(current_user)):
     m = await require_member(pool_id, user["id"])
     if not m.get("is_creator"):
         raise HTTPException(403, "Only the pool creator can start the ride")
+    existing = await db.database["ride_pools"].find_one({"_id": str(pool_id)}, {"ride_mode": 1})
+    min_seats = 1 if existing and existing.get("ride_mode") == "DRIVER_RIDE" else 2
     row = await db.database["ride_pools"].find_one_and_update(
         {
             "_id": str(pool_id),
             "status": {"$in": ["OPEN", "PENDING_APPROVAL", "LOCKED"]},
-            "occupied_seats": {"$gte": 2},
+            "occupied_seats": {"$gte": min_seats},
         },
         {"$set": {"status": "IN_PROGRESS", "updated_at": _utcnow()}, "$inc": {"version": 1}},
         return_document=ReturnDocument.AFTER,
     )
     if not row:
-        raise HTTPException(409, "Pool cannot be started (needs 2+ riders and an open/locked status)")
+        raise HTTPException(409, f"Ride cannot be started (needs {min_seats}+ booked rider(s) and open/locked status)")
+    await notify_pool(str(pool_id), "pool.started")
     return {"status": row["status"]}
 
 
@@ -847,30 +1031,45 @@ async def complete_pool(pool_id: uuid.UUID, user: dict = Depends(current_user)):
     )
     if not p:
         raise HTTPException(409, "Pool is not in progress")
-    members = await db.database["pool_members"].find({"pool_id": pid}, {"user_id": 1}).to_list(20)
+    members = await db.database["pool_members"].find({"pool_id": pid}).to_list(20)
     fare = p["per_seat_fare_paise"]
     fee = fare * settings.platform_fee_bps // 10_000
     for mem in members:
         uid = mem["user_id"]
-        await Ledger.record(
-            db.database, pid, uid, "CAPTURE", fare, f"capture:{pid}:{uid}",
-            {"per_seat_fare_paise": fare},
-        )
-        await Ledger.record(
-            db.database, pid, uid, "PLATFORM_FEE", fee, f"fee:{pid}:{uid}",
-            {"bps": settings.platform_fee_bps},
-        )
+        if mem.get("seat_count", 1) > 0:
+            await Ledger.record(
+                db.database, pid, uid, "CAPTURE", fare, f"capture:{pid}:{uid}",
+                {"per_seat_fare_paise": fare},
+            )
+            await Ledger.record(
+                db.database, pid, uid, "PLATFORM_FEE", fee, f"fee:{pid}:{uid}",
+                {"bps": settings.platform_fee_bps},
+            )
         await db.database["users"].update_one(
             {"_id": uid},
             {"$inc": {"completed_trips": 1}, "$set": {"updated_at": now}},
         )
+    await notify_pool(pid, "pool.completed")
     return {"status": "COMPLETED", "captured_per_seat_paise": fare, "platform_fee_per_seat_paise": fee}
+
+
+@app.get("/driver/rides")
+async def driver_rides(user: dict = Depends(current_user)):
+    docs = await db.database["ride_pools"].find(
+        {"creator_id": user["id"], "ride_mode": "DRIVER_RIDE"}
+    ).sort("window_start", ASCENDING).to_list(100)
+    out = await _pools_public_list(docs)
+    for item in out:
+        item["pending_requests"] = await db.database["pool_requests"].count_documents(
+            {"pool_id": item["id"], "status": "PENDING"}
+        )
+    return out
 
 
 # --------------------------------------------------------------------------- safety
 
 
-@app.post("/pools/{pool_id}/sos", status_code=201)
+@app.post("/pools/{pool_id}/sos", status_code=201, dependencies=[Depends(rate_limit("sos", 5, 60))])
 async def sos(pool_id: uuid.UUID, body: SosIn = SosIn(), user: dict = Depends(current_user)):
     await require_member(pool_id, user["id"])
     pid = str(pool_id)
@@ -901,12 +1100,13 @@ async def sos(pool_id: uuid.UUID, body: SosIn = SosIn(), user: dict = Depends(cu
         "lng": lng,
     }
     await emit("safety.sos", payload)
+    await notify_pool(pid, "safety.sos", {"share_token": token})
     return {"event_id": eid, "share_token": token, "track_url": f"/track/{token}"}
 
 
 @app.get("/track/{share_token}")
 async def track(share_token: str):
-    """Public, token-gated mock live GPS: a simulated cab moving pickup -> drop (loops every 3 min)."""
+    """Public, token-gated live trip share returning the last real recorded coordinates."""
     ev = await db.database["safety_events"].find_one({"share_token": share_token})
     if not ev:
         raise HTTPException(404, "Unknown share token")
@@ -915,11 +1115,9 @@ async def track(share_token: str):
     if not p or not u:
         raise HTTPException(404, "Unknown share token")
 
-    elat, elng = _point_latlng(ev["location_geom"])
+    loc = p.get("driver_location") or ev["location_geom"]
+    clat, clng = _point_latlng(loc)
     dlat, dlng = _point_latlng(p["drop_geom"])
-    period = 180.0
-    elapsed = (_utcnow() - _as_utc(ev["created_at"])).total_seconds()
-    lat, lng = Routing.interpolate((elat, elng), (dlat, dlng), (elapsed % period) / period)
     return {
         "rider": u["full_name"],
         "status": p["status"],
@@ -927,9 +1125,8 @@ async def track(share_token: str):
         "pickup_neighborhood": p["pickup_neighborhood"],
         "drop_neighborhood": p["drop_neighborhood"],
         "destination": {"lat": dlat, "lng": dlng},
-        "current": {"lat": lat, "lng": lng},
-        "updated_at": _utcnow(),
-        "mock": True,
+        "current": {"lat": clat, "lng": clng},
+        "updated_at": _as_utc(ev["created_at"]),
     }
 
 
@@ -1001,7 +1198,64 @@ async def my_ledger(user: dict = Depends(current_user)):
     ]
 
 
-# --------------------------------------------------------------------------- websocket chat
+# --------------------------------------------------------------------------- websocket chat & history
+
+
+def _serialize_chat_doc(h: dict, users: dict[str, dict]) -> dict:
+    if h.get("kind") == "system" or h.get("sender_id") == "system":
+        return {
+            "type": "system",
+            "id": h["_id"],
+            "event": h.get("event", "info"),
+            "body": h["body"],
+            "created_at": _as_utc(h["created_at"]).isoformat(),
+        }
+    return {
+        "type": "message",
+        "id": h["_id"],
+        "sender_id": h["sender_id"],
+        "sender_name": users.get(h["sender_id"], {}).get("full_name", "Unknown"),
+        "body": h["body"],
+        "created_at": _as_utc(h["created_at"]).isoformat(),
+    }
+
+
+async def _load_chat_history(pool_id: str, limit: int = 60, before: Optional[datetime] = None) -> tuple[list[dict], bool]:
+    query: dict = {"pool_id": pool_id}
+    if before is not None:
+        query["created_at"] = {"$lt": _as_utc(before)}
+    docs = await db.database["chat_messages"].find(query).sort("created_at", DESCENDING).limit(limit + 1).to_list(limit + 1)
+    has_more = len(docs) > limit
+    if has_more:
+        docs = docs[:limit]
+    docs.reverse()
+    sender_ids = [d["sender_id"] for d in docs if d.get("sender_id") and d.get("sender_id") != "system"]
+    users, _ = await _users_map(sender_ids)
+    return [_serialize_chat_doc(d, users) for d in docs], has_more
+
+
+async def _load_read_receipts(pool_id: str) -> dict[str, dict]:
+    rows = await db.database["chat_reads"].find({"pool_id": pool_id}).to_list(50)
+    return {
+        r["user_id"]: {
+            "last_message_id": r.get("last_message_id"),
+            "read_at": _as_utc(r["read_at"]).isoformat() if r.get("read_at") else None,
+        }
+        for r in rows
+    }
+
+
+@app.get("/pools/{pool_id}/messages")
+async def list_chat_messages(
+    pool_id: uuid.UUID,
+    before: Optional[datetime] = None,
+    limit: int = Query(50, ge=1, le=100),
+    user: dict = Depends(current_user),
+):
+    await require_member(pool_id, user["id"])
+    pid = str(pool_id)
+    messages, has_more = await _load_chat_history(pid, limit=limit, before=before)
+    return {"messages": messages, "has_more": has_more}
 
 
 @app.websocket("/ws/pools/{pool_id}/chat")
@@ -1009,75 +1263,163 @@ async def chat_ws(ws: WebSocket, pool_id: uuid.UUID, token: str = Query(...)):
     try:
         uid = str(uuid.UUID(decode_token(token)))
     except Exception:
-        await ws.close(code=4401)
+        await ws.close(code=4401, reason="Invalid or expired token")
         return
     pid = str(pool_id)
-    user = await db.database["users"].find_one({"_id": uid}, {"full_name": 1})
-    is_member = user and await db.database["pool_members"].find_one(
-        {"pool_id": pid, "user_id": uid}, {"_id": 1}
+    user = await db.database["users"].find_one({"_id": uid}, {"full_name": 1, "is_blocked": 1})
+    is_member = (
+        user
+        and not user.get("is_blocked")
+        and await db.database["pool_members"].find_one({"pool_id": pid, "user_id": uid}, {"_id": 1})
     )
     if not is_member:
-        await ws.close(code=4403)
+        await ws.close(code=4403, reason="Pool membership required")
         return
+
     await ws.accept()
-    channel = f"chat:{pid}"
-    history = await db.database["chat_messages"].find(
-        {"pool_id": pid}
-    ).sort("created_at", DESCENDING).limit(50).to_list(50)
-    history.reverse()
-    users, _ = await _users_map([h["sender_id"] for h in history])
-    await ws.send_text(json.dumps({
-        "type": "history",
-        "messages": [
-            {
-                "id": h["_id"],
-                "sender_id": h["sender_id"],
-                "sender_name": users.get(h["sender_id"], {}).get("full_name", "Unknown"),
-                "body": h["body"],
-                "created_at": _as_utc(h["created_at"]).isoformat(),
-            }
-            for h in history
-        ],
-    }))
+    channel = hub.channel(pid)
+
+    # Subscribe BEFORE loading history so zero messages published during connect are lost.
     pubsub = db.redis.pubsub()
     await pubsub.subscribe(channel)
+    conn = await hub.register(pid, ws, uid, user["full_name"])
 
-    async def pump():
-        async for msg in pubsub.listen():
-            if msg["type"] == "message":
-                await ws.send_text(msg["data"])
+    async def safe_send(payload: dict) -> bool:
+        try:
+            await ws.send_text(json.dumps(payload, default=str))
+            return True
+        except Exception:
+            return False
 
-    task = asyncio.create_task(pump())
     try:
-        while True:
-            raw = await ws.receive_text()
+        messages, has_more = await _load_chat_history(pid, limit=60)
+        read_receipts = await _load_read_receipts(pid)
+        await safe_send({
+            "type": "history",
+            "messages": messages,
+            "has_more": has_more,
+            "read_receipts": read_receipts,
+            "online": hub.online_users(pid),
+        })
+
+        async def pump():
             try:
-                body = json.loads(raw).get("body", "")
-            except (ValueError, AttributeError):
-                body = raw
-            body = str(body).strip()[:2000]
-            if not body:
-                continue
-            mid = str(uuid.uuid4())
-            now = _utcnow()
-            await db.database["chat_messages"].insert_one({
-                "_id": mid,
-                "pool_id": pid,
-                "sender_id": uid,
-                "body": body,
-                "created_at": now,
-            })
-            await db.redis.publish(channel, json.dumps({
-                "type": "message",
-                "id": mid,
-                "sender_id": uid,
-                "sender_name": user["full_name"],
-                "body": body,
-                "created_at": now.isoformat(),
-            }))
-    except WebSocketDisconnect:
-        pass
+                async for msg in pubsub.listen():
+                    if msg.get("type") == "message":
+                        data = msg.get("data")
+                        if isinstance(data, bytes):
+                            data = data.decode("utf-8", "ignore")
+                        await ws.send_text(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("ws pump ended pool=%s user=%s: %s", pid, uid, exc)
+
+        task = asyncio.create_task(pump())
+        try:
+            while True:
+                raw = await ws.receive_text()
+                frame_type = "message"
+                payload: dict = {}
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        frame_type = str(parsed.get("type") or "message")
+                    else:
+                        payload = {"body": str(parsed)}
+                except (ValueError, TypeError):
+                    payload = {"body": raw}
+
+                if frame_type == "ping":
+                    await safe_send({"type": "pong", "ts": _utcnow().isoformat()})
+                    continue
+
+                if frame_type == "typing":
+                    is_typing = bool(payload.get("is_typing"))
+                    await hub.publish(pid, {
+                        "type": "typing",
+                        "user_id": uid,
+                        "user_name": user["full_name"],
+                        "is_typing": is_typing,
+                    })
+                    continue
+
+                if frame_type == "read":
+                    last_id = str(payload.get("last_message_id") or "").strip()
+                    if not last_id:
+                        continue
+                    now = _utcnow()
+                    await db.database["chat_reads"].update_one(
+                        {"pool_id": pid, "user_id": uid},
+                        {"$set": {"last_message_id": last_id, "read_at": now}},
+                        upsert=True,
+                    )
+                    await hub.publish(pid, {
+                        "type": "read",
+                        "user_id": uid,
+                        "last_message_id": last_id,
+                        "read_at": now.isoformat(),
+                    })
+                    continue
+
+                if frame_type != "message":
+                    await safe_send({
+                        "type": "error",
+                        "code": "unsupported_type",
+                        "message": f"Unsupported frame type: {frame_type}",
+                    })
+                    continue
+
+                raw_body = str(payload.get("body") or "").strip()
+                client_id = str(payload.get("client_id") or "").strip() or None
+                if not raw_body:
+                    continue
+                if len(raw_body) > 2000:
+                    await safe_send({
+                        "type": "error",
+                        "code": "message_too_long",
+                        "client_id": client_id,
+                        "message": "Message exceeds 2,000 characters",
+                    })
+                    continue
+
+                mid = str(uuid.uuid4())
+                now = _utcnow()
+                await db.database["chat_messages"].insert_one({
+                    "_id": mid,
+                    "pool_id": pid,
+                    "sender_id": uid,
+                    "kind": "message",
+                    "body": raw_body,
+                    "created_at": now,
+                })
+                await db.database["chat_reads"].update_one(
+                    {"pool_id": pid, "user_id": uid},
+                    {"$set": {"last_message_id": mid, "read_at": now}},
+                    upsert=True,
+                )
+                await hub.publish(pid, {
+                    "type": "message",
+                    "id": mid,
+                    "client_id": client_id,
+                    "sender_id": uid,
+                    "sender_name": user["full_name"],
+                    "body": raw_body,
+                    "created_at": now.isoformat(),
+                })
+        except WebSocketDisconnect:
+            pass
+        finally:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
     finally:
-        task.cancel()
-        await pubsub.unsubscribe(channel)
-        await pubsub.aclose()
+        await hub.unregister(pid, conn)
+        try:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+        except Exception:
+            pass

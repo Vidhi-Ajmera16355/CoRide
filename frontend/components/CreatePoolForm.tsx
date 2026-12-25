@@ -52,7 +52,6 @@ export default function CreatePoolForm({
     fare: 1100,
     flight: "UK-812",
   });
-  const [flightInfo, setFlightInfo] = useState<any>(null);
   const [busy, setBusy] = useState(false);
 
   const policyAllowed = (key: string) => {
@@ -64,18 +63,6 @@ export default function CreatePoolForm({
   };
 
   const swap = () => setF((prev) => ({ ...prev, pickup: prev.drop, drop: prev.pickup }));
-
-  const lookupFlight = async () => {
-    if (!f.flight.trim()) return;
-    try {
-      const info = await api(`/flights/${f.flight.trim()}`);
-      setFlightInfo(info);
-      toast.success(`Flight ${info.flight_number}`, `${info.airline} · ${info.route} · ${info.terminal}`);
-    } catch (e: any) {
-      setFlightInfo(null);
-      toast.error("Flight lookup failed", e.message);
-    }
-  };
 
   const submit = async () => {
     setBusy(true);
@@ -248,24 +235,14 @@ export default function CreatePoolForm({
         {f.pool_type.startsWith("AIRPORT") && (
           <div>
             <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Flight number
+              Flight number (optional)
             </span>
-            <div className="flex gap-1.5">
-              <input
-                className="input font-mono uppercase"
-                value={f.flight}
-                placeholder="AI-505"
-                onChange={(e) => setF({ ...f, flight: e.target.value })}
-              />
-              <button type="button" onClick={lookupFlight} className="btn-ghost shrink-0 px-2.5" title="Lookup flight">
-                <Plane size={14} />
-              </button>
-            </div>
-            {flightInfo && (
-              <p className="mt-1 text-[11px] font-medium text-sky-700">
-                {flightInfo.airline} · {flightInfo.route} · {flightInfo.terminal}
-              </p>
-            )}
+            <input
+              className="input font-mono uppercase"
+              value={f.flight}
+              placeholder="e.g. AI-505"
+              onChange={(e) => setF({ ...f, flight: e.target.value })}
+            />
           </div>
         )}
       </div>

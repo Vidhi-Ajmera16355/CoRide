@@ -10,7 +10,6 @@ import {
   Lock,
   Plane,
   ShieldCheck,
-  Sparkles,
   Users,
   Wallet,
 } from "lucide-react";
@@ -18,42 +17,11 @@ import { api, setToken } from "@/lib/api";
 import { Avatar } from "./ui";
 import { useToast } from "./Toast";
 
-const DEMO = [
-  {
-    email: "ananya@example.com",
-    name: "Ananya Sharma",
-    tag: "WOMEN ONLY",
-    tagCls: "bg-rose-50 text-rose-700 ring-rose-200/80",
-    desc: "Hosts HSR → KIA T2 · AI-505",
-  },
-  {
-    email: "priya@example.com",
-    name: "Priya Nair",
-    tag: "FEMALE KYC",
-    tagCls: "bg-pink-50 text-pink-700 ring-pink-200/80",
-    desc: "Ready to request a seat",
-  },
-  {
-    email: "rohan@example.com",
-    name: "Rohan Verma",
-    tag: "OPEN POOL",
-    tagCls: "bg-emerald-50 text-emerald-700 ring-emerald-200/80",
-    desc: "Hosts Koramangala → KIA T1 · 6E-214",
-  },
-  {
-    email: "kabir@example.com",
-    name: "Kabir Mehta",
-    tag: "MEN ONLY",
-    tagCls: "bg-indigo-50 text-indigo-700 ring-indigo-200/80",
-    desc: "Hosts Whitefield → Coorg",
-  },
-];
-
 const HIGHLIGHTS = [
-  { Icon: BadgeCheck, title: "Verified Profiles", desc: "KYC hash & masked phone privacy" },
+  { Icon: BadgeCheck, title: "Verified Profiles", desc: "Admin-reviewed KYC & masked phone privacy" },
   { Icon: ShieldCheck, title: "Gender Isolation", desc: "Enforced server-side before results leave" },
   { Icon: Users, title: "Mutual Approval", desc: "Every co-rider approves before unlock" },
-  { Icon: Wallet, title: "Auto Fare Split", desc: "Exact integer-paise refunds on join" },
+  { Icon: Wallet, title: "Auto Fare Split", desc: "Exact integer-paise split on join" },
 ];
 
 export default function AuthCard({ onAuth }: { onAuth: () => void }) {
@@ -378,54 +346,9 @@ export default function AuthCard({ onAuth }: { onAuth: () => void }) {
                 )}
               </button>
               <div className="flex items-center justify-center gap-1.5 pt-1 text-[11px] text-slate-400">
-                <Lock size={11} /> Raw phone numbers & KYC IDs are never stored
+                <Lock size={11} /> Raw phone numbers & reviewed ID docs are never kept
               </div>
             </form>
-          </div>
-
-          {/* Demo Personas */}
-          <div className="card p-5">
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-sm font-bold text-ink-900">
-                <Sparkles size={15} className="text-brand-600" /> Quick demo login
-              </div>
-              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
-                pw: password123
-              </span>
-            </div>
-            <div className="grid gap-2">
-              {DEMO.map((d, i) => (
-                <motion.button
-                  key={d.email}
-                  type="button"
-                  disabled={busy !== null}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.16 + i * 0.05 }}
-                  whileHover={{ y: -1 }}
-                  whileTap={{ scale: 0.985 }}
-                  onClick={() => login(d.email, "password123", d.email)}
-                  className="group flex w-full items-center gap-3 rounded-xl border border-slate-200/80 bg-white p-2.5 text-left transition-all hover:border-brand-400 hover:bg-brand-50/40 hover:shadow-sm disabled:opacity-60"
-                >
-                  <Avatar name={d.name} size="sm" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-xs font-bold text-ink-900">{d.name}</span>
-                      <span className={`badge shrink-0 ring-1 ring-inset ${d.tagCls}`}>{d.tag}</span>
-                    </div>
-                    <div className="truncate text-[11px] text-slate-500">{d.desc}</div>
-                  </div>
-                  {busy === d.email ? (
-                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-brand-200 border-t-brand-600" />
-                  ) : (
-                    <ArrowRight
-                      size={14}
-                      className="shrink-0 text-slate-300 transition-transform group-hover:translate-x-0.5 group-hover:text-brand-600"
-                    />
-                  )}
-                </motion.button>
-              ))}
-            </div>
           </div>
         </motion.section>
       </div>
