@@ -1,4 +1,4 @@
-export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_URL = process.env.API_URL || "http://localhost:8000";
 export const WS_URL = API_URL.replace(/^http/, "ws");
 export const MAPTILER_KEY = process.env.NEXT_PUBLIC_MAPTILER_KEY || "";
 export const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
@@ -73,10 +73,10 @@ export async function api<T = any>(
       typeof detail === "string"
         ? detail
         : detail?.message
-        ? detail.message
-        : detail
-        ? JSON.stringify(detail)
-        : `HTTP ${res.status}`;
+          ? detail.message
+          : detail
+            ? JSON.stringify(detail)
+            : `HTTP ${res.status}`;
     throw Object.assign(new Error(msg), { status: res.status, detail });
   }
   return data as T;
@@ -85,7 +85,7 @@ export async function api<T = any>(
 export async function logoutSession(): Promise<void> {
   try {
     await api("/auth/logout", { method: "POST", retryAuth: false });
-  } catch {}
+  } catch { }
 }
 
 export async function getWsTicket(): Promise<string> {

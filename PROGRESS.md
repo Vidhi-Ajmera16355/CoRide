@@ -46,7 +46,7 @@
    - Set `MONGODB_URL` to your MongoDB URI.
    - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` are configured; set `ADMIN_EMAILS=your@gmail.com` for Admin access (requires Google Sign-In).
 2. **Configure `frontend/.env`:**
-   - `NEXT_PUBLIC_API_URL=http://localhost:8000`
+   - `API_URL=http://localhost:8000`
    - `NEXT_PUBLIC_MAPTILER_KEY` & `NEXT_PUBLIC_GOOGLE_CLIENT_ID`
 3. **Start Backend & Frontend:**
    ```powershell
