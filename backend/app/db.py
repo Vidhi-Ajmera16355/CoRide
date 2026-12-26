@@ -74,7 +74,7 @@ class InMemoryRedis:
         self._counters[key] = (val, time.monotonic() + seconds)
         return True
 
-    async def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+    async def set(self, key: str, value: str, nx: bool = False, px: int | None = None, ex: int | None = None) -> bool:
         now = time.monotonic()
         existing = self._locks.get(key)
         if existing and existing[1] <= now:
@@ -82,9 +82,27 @@ class InMemoryRedis:
             existing = None
         if nx and existing is not None:
             return False
-        exp = now + (px / 1000.0) if px is not None else float("inf")
+        if px is not None:
+            exp = now + (px / 1000.0)
+        elif ex is not None:
+            exp = now + float(ex)
+        else:
+            exp = float("inf")
         self._locks[key] = (value, exp)
         return True
+
+    async def get(self, key: str) -> str | None:
+        now = time.monotonic()
+        existing = self._locks.get(key)
+        if not existing:
+            return None
+        if existing[1] <= now:
+            self._locks.pop(key, None)
+            return None
+        return existing[0]
+
+    async def delete(self, key: str) -> int:
+        return 1 if self._locks.pop(key, None) is not None else 0
 
     async def eval(self, lua: str, numkeys: int, key: str, token: str) -> int:
         # Matches lock_release compare-and-delete semantics.
@@ -205,6 +223,9 @@ async def close() -> None:
 async def ensure_schema() -> None:
     """Create MongoDB indexes idempotently."""
     await database["users"].create_index([("email", ASCENDING)], unique=True)
+    await database["users"].create_index([("google_sub", ASCENDING)], unique=True, sparse=True)
+    await database["user_sessions"].create_index([("token_hash", ASCENDING)], unique=True)
+    await database["user_sessions"].create_index([("user_id", ASCENDING)])
     await database["kyc_verifications"].create_index([("user_id", ASCENDING)], unique=True)
 
     await database["ride_pools"].create_index([("pickup_geom", "2dsphere")])
@@ -226,8 +247,15 @@ async def ensure_schema() -> None:
         [("pool_id", ASCENDING), ("requester_id", ASCENDING)], unique=True
     )
 
-    await database["ledger_transactions"].create_index([("idempotency_key", ASCENDING)], unique=True)
-    await database["ledger_transactions"].create_index([("pool_id", ASCENDING), ("user_id", ASCENDING)])
+    await database["payment_dues"].create_index(
+        [("pool_id", ASCENDING), ("payer_id", ASCENDING)], unique=True
+    )
+    await database["payment_dues"].create_index([("payer_id", ASCENDING), ("status", ASCENDING)])
+    await database["payment_dues"].create_index([("payee_id", ASCENDING), ("status", ASCENDING)])
+
+    await database["ride_ratings"].create_index(
+        [("pool_id", ASCENDING), ("rater_id", ASCENDING), ("ratee_id", ASCENDING)], unique=True
+    )
 
     await database["chat_messages"].create_index([("pool_id", ASCENDING), ("created_at", ASCENDING)])
     await database["chat_reads"].create_index(

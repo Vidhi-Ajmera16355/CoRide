@@ -1,4 +1,4 @@
-"""Core domain helpers: routing math, immutable fare ledger, and admin-reviewed KYC."""
+"""Core domain helpers: routing math, direct payment dues, and admin-reviewed KYC."""
 import hashlib
 import math
 import uuid
@@ -13,7 +13,7 @@ MAX_DETOUR_MINS = 15.0
 
 
 class RoutingMath:
-    """Offline Haversine distance + detour ETA helper (used alongside OSRM road routing)."""
+    """Offline Haversine distance + detour ETA helper."""
 
     @staticmethod
     def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -49,36 +49,46 @@ class RoutingMath:
         return detour_mins <= MAX_DETOUR_MINS
 
 
-class LedgerService:
-    """Append-only, idempotent ledger on MongoDB. All amounts are integer paise."""
+class PaymentDueService:
+    """Direct peer-to-peer payment dues (Cash or UPI). Whole rupees; no gateway or platform fee."""
 
-    TYPES = ("PRE_AUTH_HOLD", "CAPTURE", "REFUND", "PLATFORM_FEE", "CASH_PAYMENT", "UPI_PAYMENT")
+    STATES = ("DUE", "MARKED_PAID", "CONFIRMED", "DISPUTED", "WAIVED")
+    METHODS = ("UPI", "CASH")
+
+    @staticmethod
+    def whole_rupees_paise(amount_paise: int) -> int:
+        return (int(amount_paise) // 100) * 100
 
     @classmethod
-    async def record(
+    async def create_due(
         cls,
         database,
         pool_id: str,
-        user_id: str,
-        tx_type: str,
+        payer_id: str,
+        payee_id: str,
         amount_paise: int,
-        idempotency_key: str,
-        metadata: Optional[dict] = None,
+        payee_upi_id: Optional[str] = None,
     ) -> bool:
-        if tx_type not in cls.TYPES:
-            raise ValueError(f"bad tx_type {tx_type}")
-        if not isinstance(amount_paise, int) or isinstance(amount_paise, bool):
-            raise TypeError("amount_paise must be an int")
+        if payer_id == payee_id:
+            return False
+        whole_paise = cls.whole_rupees_paise(amount_paise)
+        now = datetime.now(timezone.utc)
         try:
-            await database["ledger_transactions"].insert_one({
+            await database["payment_dues"].insert_one({
                 "_id": str(uuid.uuid4()),
                 "pool_id": str(pool_id),
-                "user_id": str(user_id),
-                "tx_type": tx_type,
-                "amount_paise": amount_paise,
-                "idempotency_key": idempotency_key,
-                "metadata": metadata or {},
-                "created_at": datetime.now(timezone.utc),
+                "payer_id": str(payer_id),
+                "payee_id": str(payee_id),
+                "amount_paise": whole_paise,
+                "amount_rupees": whole_paise // 100,
+                "payee_upi_id": payee_upi_id,
+                "status": "DUE",
+                "method": None,
+                "reference": None,
+                "marked_paid_at": None,
+                "confirmed_at": None,
+                "created_at": now,
+                "updated_at": now,
             })
             return True
         except DuplicateKeyError:
@@ -157,7 +167,6 @@ class KycService:
                     "review_notes": notes,
                     "updated_at": now,
                 },
-                # Delete uploaded ID document immediately after admin review
                 "$unset": {"document_data": ""},
             },
             return_document=ReturnDocument.AFTER,

@@ -23,9 +23,10 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api, PLACES, rupees } from "@/lib/api";
+import { api, PlaceResult, rupees } from "@/lib/api";
 import MapView from "./MapView";
 import ChatPanel from "./ChatPanel";
+import PlaceInput from "./PlaceInput";
 import {
   Avatar,
   formatDateShort,
@@ -58,10 +59,11 @@ export default function PoolDetail({
   const [pool, setPool] = useState<any>(null);
   const [pax, setPax] = useState<any[]>([]);
   const [reqs, setReqs] = useState<any[]>([]);
-  const [pickup, setPickup] = useState("Koramangala 4th Block");
+  const [pickupPlace, setPickupPlace] = useState<PlaceResult | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [sosLink, setSosLink] = useState("");
+  const [sosInfo, setSosInfo] = useState<{ url: string; emergencyContact?: string } | null>(null);
   const [sosModal, setSosModal] = useState(false);
+  const [ratedUsers, setRatedUsers] = useState<Record<string, number>>({});
   const [err, setErr] = useState("");
   const toast = useToast();
 
@@ -83,7 +85,7 @@ export default function PoolDetail({
 
   useEffect(() => {
     setPool(null);
-    setSosLink("");
+    setSosInfo(null);
     setErr("");
     load();
   }, [load]);
@@ -128,24 +130,36 @@ export default function PoolDetail({
     { lat: pc[0], lng: pc[1], label: `${pool.pickup_neighborhood} (approx.)`, color: "#059669", pulse: true },
     { lat: dc[0], lng: dc[1], label: pool.drop_neighborhood, color: "#e11d48" },
   ];
-  const mapPoints = pool.member_pickups
-    ? [
-        ...pts,
-        ...pool.member_pickups.map((m: any) => ({
+  const mapPoints = [
+    ...pts,
+    ...(pool.member_pickups
+      ? pool.member_pickups.map((m: any) => ({
           lat: m.lat,
           lng: m.lng,
           label: "Verified member pickup",
           color: "#2563eb",
-        })),
-      ]
-    : pts;
+        }))
+      : []),
+    ...(pool.driver_location
+      ? [
+          {
+            lat: pool.driver_location.lat,
+            lng: pool.driver_location.lng,
+            label: "Live driver",
+            color: "#dc2626",
+            kind: "cab" as const,
+            pulse: true,
+          },
+        ]
+      : []),
+  ];
 
   const pol = policyMeta(pool.gender_policy);
   const st = statusMeta(pool.status);
   const pType = poolTypeMeta(pool.pool_type);
   const mine = pool.my_request;
   const pending = reqs.filter((r) => r.status === "PENDING");
-  const reqPlace = PLACES[pickup];
+  const minStartSeats = pool.ride_mode === "DRIVER_RIDE" ? 1 : 2;
   const fillPct = Math.min(100, Math.round((pool.occupied_seats / pool.max_seats) * 100));
   const savingPct = Math.round((1 - pool.per_seat_fare_paise / pool.base_cab_fare_paise) * 100);
   const stageIdx =
@@ -158,12 +172,32 @@ export default function PoolDetail({
       : 0;
 
   const copySos = async () => {
+    if (!sosInfo?.url) return;
     try {
-      await navigator.clipboard.writeText(sosLink);
+      await navigator.clipboard.writeText(sosInfo.url);
       toast.success("Link copied", "Share it with trusted contacts.");
     } catch {
-      toast.info("Copy manually", sosLink);
+      toast.info("Copy manually", sosInfo.url);
     }
+  };
+
+  const shareLiveLocation = () => {
+    if (!navigator.geolocation) {
+      toast.error("Geolocation unsupported in this browser");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        act(
+          "loc",
+          () =>
+            api(`/pools/${poolId}/location`, {
+              body: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+            }),
+          "Live location updated"
+        ),
+      () => toast.error("Location permission denied")
+    );
   };
 
   return (
@@ -371,9 +405,52 @@ export default function PoolDetail({
                 </div>
               </div>
               {p.bio && <p className="mt-2.5 text-xs leading-relaxed text-slate-600">{p.bio}</p>}
-              {p.phone_masked && (
-                <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-white px-2 py-1 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200/70">
-                  <Phone size={10} /> {p.phone_masked}
+              {(p.phone || p.phone_masked) && (
+                <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-white px-2 py-1 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200/70">
+                  <Phone size={10} /> {p.phone || p.phone_masked}
+                </div>
+              )}
+              {pool.is_creator && pool.status === "IN_PROGRESS" && p.user_id !== me.id && !p.no_show && (
+                <button
+                  onClick={() =>
+                    act(
+                      `ns-${p.user_id}`,
+                      () => api(`/pools/${poolId}/no-show/${p.user_id}`, { method: "POST" }),
+                      "Marked no-show"
+                    )
+                  }
+                  className="ml-2 mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                >
+                  Mark No-Show
+                </button>
+              )}
+              {pool.is_member && pool.status === "COMPLETED" && p.user_id !== me.id && (
+                <div className="mt-2 flex items-center gap-1">
+                  <span className="text-[10px] font-semibold text-slate-500 mr-1">Rate:</span>
+                  {[1, 2, 3, 4, 5].map((sc) => (
+                    <button
+                      key={sc}
+                      disabled={Boolean(ratedUsers[p.user_id])}
+                      onClick={() =>
+                        act(
+                          `rate-${p.user_id}`,
+                          async () => {
+                            await api(`/pools/${poolId}/ratings`, {
+                              body: { ratee_id: p.user_id, score: sc },
+                            });
+                            setRatedUsers((prev) => ({ ...prev, [p.user_id]: sc }));
+                          },
+                          `Rated ${p.full_name} ${sc}★`
+                        )
+                      }
+                      className="p-0.5 text-amber-400 hover:scale-110 disabled:opacity-60"
+                    >
+                      <Star
+                        size={13}
+                        className={(ratedUsers[p.user_id] || 0) >= sc ? "fill-amber-400" : ""}
+                      />
+                    </button>
+                  ))}
                 </div>
               )}
             </motion.div>
@@ -427,22 +504,25 @@ export default function PoolDetail({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <select
-                  className="input flex-1 bg-white sm:max-w-[260px]"
-                  value={pickup}
-                  onChange={(e) => setPickup(e.target.value)}
-                >
-                  {Object.keys(PLACES).map((k) => (
-                    <option key={k}>{k}</option>
-                  ))}
-                </select>
+                <div className="flex-1 sm:max-w-[280px]">
+                  <PlaceInput
+                    value={pickupPlace}
+                    onChange={setPickupPlace}
+                    allowCurrentLocation
+                    placeholder="Search your pickup..."
+                  />
+                </div>
                 <button
                   className="btn-primary px-5"
-                  disabled={pool.occupied_seats >= pool.max_seats || busyKey === "req"}
+                  disabled={!pickupPlace || pool.occupied_seats >= pool.max_seats || busyKey === "req"}
                   onClick={() =>
+                    pickupPlace &&
                     act(
                       "req",
-                      () => api(`/pools/${poolId}/requests`, { body: { pickup: reqPlace } }),
+                      () =>
+                        api(`/pools/${poolId}/requests`, {
+                          body: { pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng } },
+                        }),
                       "Request sent!",
                       "Pool members will review your profile shortly."
                     )
@@ -579,7 +659,7 @@ export default function PoolDetail({
 
               {pool.is_creator &&
                 ["OPEN", "LOCKED", "PENDING_APPROVAL"].includes(pool.status) &&
-                pool.occupied_seats >= 2 && (
+                pool.occupied_seats >= minStartSeats && (
                   <button
                     className="btn-dark"
                     disabled={busyKey === "start"}
@@ -588,7 +668,7 @@ export default function PoolDetail({
                         "start",
                         () => api(`/pools/${poolId}/start`, { method: "POST" }),
                         "Ride started!",
-                        "Have a safe journey."
+                        "Fare is now locked."
                       )
                     }
                   >
@@ -597,48 +677,85 @@ export default function PoolDetail({
                 )}
 
               {pool.is_creator && pool.status === "IN_PROGRESS" && (
+                <>
+                  <button className="btn-ghost" disabled={busyKey === "loc"} onClick={shareLiveLocation}>
+                    <Navigation size={14} className="text-brand-600" /> Broadcast GPS
+                  </button>
+                  <button
+                    className="btn-primary"
+                    disabled={busyKey === "complete"}
+                    onClick={() =>
+                      act(
+                        "complete",
+                        () => api(`/pools/${poolId}/complete`, { method: "POST" }),
+                        "Ride completed!",
+                        "Direct Cash/UPI dues created in Payments."
+                      )
+                    }
+                  >
+                    <Flag size={14} /> Complete ride
+                  </button>
+                </>
+              )}
+
+              {!pool.is_creator && ["OPEN", "LOCKED", "PENDING_APPROVAL"].includes(pool.status) && (
                 <button
-                  className="btn-primary"
-                  disabled={busyKey === "complete"}
+                  className="btn-ghost"
+                  disabled={busyKey === "leave"}
                   onClick={() =>
-                    act(
-                      "complete",
-                      () => api(`/pools/${poolId}/complete`, { method: "POST" }),
-                      "Ride completed!",
-                      "Per-seat fares captured to ledger."
-                    )
+                    act("leave", () => api(`/pools/${poolId}/leave`, { method: "POST" }), "You left the ride")
                   }
                 >
-                  <Flag size={14} /> Complete ride
+                  Leave ride
+                </button>
+              )}
+
+              {pool.is_creator && ["OPEN", "LOCKED", "PENDING_APPROVAL", "IN_PROGRESS"].includes(pool.status) && (
+                <button
+                  className="btn-ghost text-red-700 hover:bg-red-50"
+                  disabled={busyKey === "cancel-ride"}
+                  onClick={() =>
+                    act("cancel-ride", () => api(`/pools/${poolId}/cancel`, { method: "POST" }), "Ride cancelled")
+                  }
+                >
+                  Cancel ride
                 </button>
               )}
             </div>
 
             <AnimatePresence>
-              {sosLink && (
+              {sosInfo && (
                 <motion.div
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: "auto" }}
                   exit={{ opacity: 0, height: 0 }}
                   className="overflow-hidden"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-3">
-                    <div className="flex min-w-0 items-center gap-2 text-xs text-red-900">
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-red-600" />
-                      <span className="truncate font-mono font-semibold">{sosLink}</span>
+                  <div className="space-y-2 rounded-xl border border-red-200 bg-red-50 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
+                      <span className="font-bold">Emergency Helpline: 112 (India)</span>
+                      {sosInfo.emergencyContact && (
+                        <span className="font-mono">Emergency contact: {sosInfo.emergencyContact}</span>
+                      )}
                     </div>
-                    <div className="flex gap-1.5">
-                      <button onClick={copySos} className="btn-ghost px-2.5 py-1 text-xs">
-                        <Copy size={12} /> Copy
-                      </button>
-                      <a
-                        href={sosLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="btn-danger px-2.5 py-1 text-xs"
-                      >
-                        <ExternalLink size={12} /> Track live
-                      </a>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2 text-xs text-red-900">
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-red-600" />
+                        <span className="truncate font-mono font-semibold">{sosInfo.url}</span>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button onClick={copySos} className="btn-ghost px-2.5 py-1 text-xs">
+                          <Copy size={12} /> Copy
+                        </button>
+                        <a
+                          href={sosInfo.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn-danger px-2.5 py-1 text-xs"
+                        >
+                          <ExternalLink size={12} /> Track live
+                        </a>
+                      </div>
                     </div>
                   </div>
                 </motion.div>
@@ -687,10 +804,13 @@ export default function PoolDetail({
                       "sos",
                       async () => {
                         const r = await api(`/pools/${poolId}/sos`, { body: {} });
-                        setSosLink(`${window.location.origin}${r.track_url}`);
+                        setSosInfo({
+                          url: `${window.location.origin}${r.track_url}`,
+                          emergencyContact: r.emergency_contact,
+                        });
                       },
                       "SOS alert broadcast",
-                      "Live tracking link is ready to share."
+                      "Live tracking link (expires in 24h) is ready."
                     );
                   }}
                 >

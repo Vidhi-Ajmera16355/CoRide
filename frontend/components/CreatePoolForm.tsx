@@ -1,21 +1,22 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowLeftRight,
   Car,
   Compass,
   Minus,
-  Plane,
   PlaneLanding,
   PlaneTakeoff,
   Plus,
+  Route,
   Shield,
   ShieldCheck,
   Sparkles,
   Users,
 } from "lucide-react";
-import { api, PLACES, rupees } from "@/lib/api";
+import { api, getRoadRoute, PlaceResult, rupees } from "@/lib/api";
+import PlaceInput from "./PlaceInput";
 import { useToast } from "./Toast";
 
 const POOL_TYPES = [
@@ -40,19 +41,32 @@ export default function CreatePoolForm({
   me: any;
   onCreated: (id: string) => void;
 }) {
-  const names = Object.keys(PLACES);
   const toast = useToast();
+  const [pickupPlace, setPickupPlace] = useState<PlaceResult | null>(null);
+  const [dropPlace, setDropPlace] = useState<PlaceResult | null>(null);
+  const [routeMeta, setRouteMeta] = useState<{ distanceKm: number; durationMin: number } | null>(null);
   const [f, setF] = useState({
     pool_type: "AIRPORT_DROP",
     gender_policy: "OPEN",
-    pickup: "Indiranagar 100ft Road",
-    drop: "KIA Terminal 1",
     hours: 4,
     seats: 3,
     fare: 1100,
-    flight: "UK-812",
   });
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    if (!pickupPlace || !dropPlace) {
+      setRouteMeta(null);
+      return;
+    }
+    getRoadRoute(pickupPlace, dropPlace).then((r) => {
+      if (alive && r) setRouteMeta({ distanceKm: r.distanceKm, durationMin: r.durationMin });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [pickupPlace, dropPlace]);
 
   const policyAllowed = (key: string) => {
     if (key === "OPEN") return true;
@@ -62,9 +76,17 @@ export default function CreatePoolForm({
     return false;
   };
 
-  const swap = () => setF((prev) => ({ ...prev, pickup: prev.drop, drop: prev.pickup }));
+  const swap = () => {
+    const p = pickupPlace;
+    setPickupPlace(dropPlace);
+    setDropPlace(p);
+  };
 
   const submit = async () => {
+    if (!pickupPlace || !dropPlace) {
+      toast.error("Select pickup and destination", "Search and pick real locations first.");
+      return;
+    }
     setBusy(true);
     const start = new Date(Date.now() + f.hours * 3600_000);
     try {
@@ -72,13 +94,12 @@ export default function CreatePoolForm({
         body: {
           pool_type: f.pool_type,
           gender_policy: f.gender_policy,
-          pickup_neighborhood: f.pickup,
-          drop_neighborhood: f.drop,
-          pickup: PLACES[f.pickup],
-          drop: PLACES[f.drop],
+          pickup_neighborhood: pickupPlace.name.split(",")[0],
+          drop_neighborhood: dropPlace.name.split(",")[0],
+          pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
+          drop: { lat: dropPlace.lat, lng: dropPlace.lng },
           window_start: start.toISOString(),
           window_end: new Date(start.getTime() + 45 * 60_000).toISOString(),
-          flight_number: f.pool_type.startsWith("AIRPORT") ? f.flight || null : null,
           max_seats: Number(f.seats),
           base_cab_fare_paise: Math.round(Number(f.fare) * 100),
         },
@@ -92,19 +113,15 @@ export default function CreatePoolForm({
     }
   };
 
-  const farePaise = Math.max(1, Math.round(Number(f.fare) * 100));
-  const fullSplit = Math.floor(farePaise / f.seats);
+  const farePaise = Math.max(100, Math.round(Number(f.fare) * 100));
+  const fullSplit = Math.floor(farePaise / f.seats / 100) * 100;
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="card space-y-4 p-4 sm:p-5"
-    >
+    <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="card space-y-4 p-4 sm:p-5">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-base font-extrabold text-ink-900">Host a Ride Pool</h2>
-          <p className="text-xs text-slate-500">Split the cab fare automatically as riders join.</p>
+          <h2 className="text-base font-extrabold text-ink-900">Host a Cab Pool</h2>
+          <p className="text-xs text-slate-500">Split cab fare directly in whole rupees.</p>
         </div>
         <div className="rounded-xl bg-brand-50 p-2 text-brand-700">
           <Sparkles size={16} />
@@ -149,7 +166,7 @@ export default function CreatePoolForm({
                 type="button"
                 disabled={!allowed}
                 onClick={() => setF({ ...f, gender_policy: key })}
-                title={!allowed ? "Requires matching verified KYC" : undefined}
+                title={!allowed ? "Requires admin-approved KYC" : undefined}
                 className={`flex flex-col items-center rounded-xl border px-2 py-2.5 text-center transition-all disabled:cursor-not-allowed disabled:opacity-45 ${
                   active ? `${activeCls} shadow-sm` : "border-slate-200 bg-white text-slate-600 hover:border-slate-300"
                 }`}
@@ -163,38 +180,22 @@ export default function CreatePoolForm({
         </div>
       </div>
 
-      {/* Route */}
+      {/* Real Place Search */}
       <div className="space-y-2 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3">
         <div className="flex items-center gap-2">
           <div className="flex-1 space-y-2">
-            <label className="block">
+            <div>
               <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Pickup zone
+                Pickup location
               </span>
-              <select
-                className="input bg-white"
-                value={f.pickup}
-                onChange={(e) => setF({ ...f, pickup: e.target.value })}
-              >
-                {names.map((o) => (
-                  <option key={o}>{o}</option>
-                ))}
-              </select>
-            </label>
-            <label className="block">
+              <PlaceInput value={pickupPlace} onChange={setPickupPlace} allowCurrentLocation placeholder="Search pickup..." />
+            </div>
+            <div>
               <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-slate-500">
                 Destination
               </span>
-              <select
-                className="input bg-white"
-                value={f.drop}
-                onChange={(e) => setF({ ...f, drop: e.target.value })}
-              >
-                {names.map((o) => (
-                  <option key={o}>{o}</option>
-                ))}
-              </select>
-            </label>
+              <PlaceInput value={dropPlace} onChange={setDropPlace} placeholder="Search destination..." />
+            </div>
           </div>
           <motion.button
             type="button"
@@ -206,45 +207,32 @@ export default function CreatePoolForm({
             <ArrowLeftRight size={14} />
           </motion.button>
         </div>
-      </div>
-
-      {/* Departure presets + Flight */}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div>
-          <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Departs in
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {HOUR_PRESETS.map((h) => (
-              <button
-                key={h}
-                type="button"
-                onClick={() => setF({ ...f, hours: h })}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
-                  f.hours === h
-                    ? "bg-ink-900 text-white shadow-sm"
-                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                }`}
-              >
-                {h === 24 ? "+1d" : `+${h}h`}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {f.pool_type.startsWith("AIRPORT") && (
-          <div>
-            <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Flight number (optional)
-            </span>
-            <input
-              className="input font-mono uppercase"
-              value={f.flight}
-              placeholder="e.g. AI-505"
-              onChange={(e) => setF({ ...f, flight: e.target.value })}
-            />
+        {routeMeta && (
+          <div className="flex items-center gap-2 text-[11px] font-semibold text-brand-700">
+            <Route size={12} /> OSRM road route: {routeMeta.distanceKm} km · ~{routeMeta.durationMin} min
           </div>
         )}
+      </div>
+
+      {/* Departure presets */}
+      <div>
+        <span className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+          Departs in
+        </span>
+        <div className="flex flex-wrap gap-1.5">
+          {HOUR_PRESETS.map((h) => (
+            <button
+              key={h}
+              type="button"
+              onClick={() => setF({ ...f, hours: h })}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
+                f.hours === h ? "bg-ink-900 text-white shadow-sm" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+              }`}
+            >
+              {h === 24 ? "+1d" : `+${h}h`}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Seats & Fare */}
@@ -286,49 +274,19 @@ export default function CreatePoolForm({
         </label>
       </div>
 
-      {/* Live Fare Split Preview */}
       <div className="rounded-2xl border border-brand-200/70 bg-gradient-to-br from-brand-50 to-emerald-50/40 p-3.5">
         <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-brand-900">Full-cab fare split</span>
-          <span className="badge bg-brand-600 text-white">
-            Save {Math.round((1 - 1 / f.seats) * 100)}%
-          </span>
+          <span className="badge bg-brand-600 text-white">Save {Math.round((1 - 1 / f.seats) * 100)}%</span>
         </div>
         <div className="mt-2 flex items-baseline justify-between">
           <span className="text-xs text-brand-800/80">Per rider at {f.seats}/{f.seats} seats</span>
-          <span className="font-mono text-lg font-extrabold text-brand-700 tabular-nums">
-            {rupees(fullSplit)}
-          </span>
-        </div>
-        <div className="mt-2 flex gap-1.5">
-          {Array.from({ length: f.seats }).map((_, i) => {
-            const count = i + 1;
-            return (
-              <div
-                key={count}
-                className="flex-1 rounded-lg bg-white/80 px-1.5 py-1 text-center text-[10px] ring-1 ring-brand-200/60"
-              >
-                <div className="font-semibold text-slate-500">{count}p</div>
-                <div className="font-mono font-bold text-ink-900 tabular-nums">
-                  ₹{Math.floor(farePaise / count / 100)}
-                </div>
-              </div>
-            );
-          })}
+          <span className="font-mono text-lg font-extrabold text-brand-700 tabular-nums">{rupees(fullSplit)}</span>
         </div>
       </div>
 
       <button type="button" className="btn-primary w-full py-2.5" disabled={busy} onClick={submit}>
-        {busy ? (
-          <span className="inline-flex items-center gap-2">
-            <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-            Publishing pool...
-          </span>
-        ) : (
-          <>
-            <Plus size={15} /> Publish ride pool
-          </>
-        )}
+        <Plus size={15} /> {busy ? "Publishing pool..." : "Publish cab pool"}
       </button>
     </motion.div>
   );

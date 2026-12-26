@@ -13,6 +13,7 @@ export default function ProfilePanel({ me, onSaved }: { me: any; onSaved: () => 
     city: me.city || "",
     org_badge: me.org_badge || "",
     emergency_contact: me.emergency_contact || "",
+    upi_id: me.upi_id || "",
     bio: me.bio || "",
     role_mode: (me.role_mode || "PASSENGER") as "PASSENGER" | "DRIVER",
     make_model: me.vehicle?.make_model || "",
@@ -35,6 +36,7 @@ export default function ProfilePanel({ me, onSaved }: { me: any; onSaved: () => 
           city: f.city,
           org_badge: f.org_badge,
           emergency_contact: f.emergency_contact,
+          upi_id: f.upi_id,
           bio: f.bio,
           role_mode: f.role_mode,
           ...(hasVehicle
@@ -149,17 +151,30 @@ export default function ProfilePanel({ me, onSaved }: { me: any; onSaved: () => 
         </label>
       </div>
 
-      <label className="block">
-        <span className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-          <Shield size={10} /> Emergency contact
-        </span>
-        <input
-          className="input"
-          placeholder="Name & phone for SOS alerts"
-          value={f.emergency_contact}
-          onChange={(e) => setF({ ...f, emergency_contact: e.target.value })}
-        />
-      </label>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block">
+          <span className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            <Shield size={10} /> Emergency contact
+          </span>
+          <input
+            className="input"
+            placeholder="Name & phone for SOS alerts"
+            value={f.emergency_contact}
+            onChange={(e) => setF({ ...f, emergency_contact: e.target.value })}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            UPI ID (to receive fares)
+          </span>
+          <input
+            className="input font-mono"
+            placeholder="e.g. yourname@okaxis"
+            value={f.upi_id}
+            onChange={(e) => setF({ ...f, upi_id: e.target.value })}
+          />
+        </label>
+      </div>
 
       <label className="block">
         <span className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-500">

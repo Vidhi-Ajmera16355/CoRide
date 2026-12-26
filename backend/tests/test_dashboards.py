@@ -97,14 +97,19 @@ class _FakeCol:
     async def update_one(self, q, upd, upsert=False):
         await self.find_one_and_update(q, upd, upsert=upsert)
 
+    async def update_many(self, q, upd):
+        for d in self.docs:
+            if self._match(d, q) and "$set" in upd:
+                d.update(upd["$set"])
+
 
 class _FakeDB:
     def __init__(self):
         self.cols = {
             name: _FakeCol()
             for name in (
-                "users", "kyc_verifications", "ride_pools", "pool_members",
-                "pool_requests", "ledger_transactions", "chat_messages", "chat_reads", "safety_events",
+                "users", "user_sessions", "kyc_verifications", "ride_pools", "pool_members",
+                "pool_requests", "payment_dues", "ride_ratings", "chat_messages", "chat_reads", "safety_events",
             )
         }
 
@@ -193,9 +198,9 @@ def test_driver_onboarding_and_driver_ride_lifecycle(client):
     assert c.post(f"/pools/{pid}/start", headers=dh).status_code == 200
     comp = c.post(f"/pools/{pid}/complete", headers=dh)
     assert comp.status_code == 200
-    # Only passenger charged CAPTURE (not driver)
-    captures = [t for t in fake_db["ledger_transactions"].docs if t["tx_type"] == "CAPTURE"]
-    assert len(captures) == 1 and captures[0]["user_id"] == rider_id
+    # Only passenger has a direct payment due created (not driver)
+    dues = fake_db["payment_dues"].docs
+    assert len(dues) == 1 and dues[0]["payer_id"] == rider_id and dues[0]["amount_rupees"] == 250
 
 
 def test_admin_dashboard_endpoints_and_blocking(client):
@@ -205,10 +210,12 @@ def test_admin_dashboard_endpoints_and_blocking(client):
     now = datetime.now(timezone.utc)
     fake_db["users"].docs.extend([
         {"_id": uid, "email": "u@test.com", "full_name": "User", "role": "USER", "role_mode": "PASSENGER", "is_blocked": False, "created_at": now},
-        {"_id": aid, "email": "adm@test.com", "full_name": "Admin", "role": "ADMIN", "role_mode": "PASSENGER", "is_blocked": False, "created_at": now},
+        {"_id": aid, "email": "adm@test.com", "full_name": "Admin", "role": "ADMIN", "google_sub": "g-adm", "role_mode": "PASSENGER", "is_blocked": False, "created_at": now},
     ])
+    from app.config import settings
+    settings.admin_emails.add("adm@test.com")
     uh = {"Authorization": f"Bearer {create_token(uid)}"}
-    ah = {"Authorization": f"Bearer {create_token(aid)}"}
+    ah = {"Authorization": f"Bearer {create_token(aid, auth_method='google')}"}
 
     assert c.get("/admin/stats", headers=uh).status_code == 403
     assert c.get("/admin/users", headers=uh).status_code == 403

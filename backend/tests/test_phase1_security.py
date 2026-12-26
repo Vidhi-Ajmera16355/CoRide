@@ -152,8 +152,8 @@ class _FakeDB:
         self.cols = {
             name: _FakeCol()
             for name in (
-                "users", "kyc_verifications", "ride_pools", "pool_members",
-                "pool_requests", "ledger_transactions", "chat_messages", "chat_reads", "safety_events",
+                "users", "user_sessions", "kyc_verifications", "ride_pools", "pool_members",
+                "pool_requests", "payment_dues", "ride_ratings", "chat_messages", "chat_reads", "safety_events",
             )
         }
 
@@ -188,7 +188,10 @@ def test_kyc_admin_review_and_document_deletion(api_client):
         {"_id": admin_id, "email": "admin@test.com", "full_name": "Admin", "role": "ADMIN", "is_blocked": False},
     ])
     uh = {"Authorization": f"Bearer {create_token(uid)}"}
-    ah = {"Authorization": f"Bearer {create_token(admin_id)}"}
+    ah = {"Authorization": f"Bearer {create_token(admin_id, auth_method='google')}"}
+    fake_db["users"].docs[1]["google_sub"] = "g-admin-sub"
+    from app.config import settings
+    settings.admin_emails.add("admin@test.com")
 
     # Old self-verify endpoint is removed
     assert c.post("/kyc/verify", headers=uh, json={"gender": "FEMALE"}).status_code == 404
@@ -245,7 +248,9 @@ def test_blocked_user_rejected_on_api_and_socket(api_client):
     fake_db["pool_members"].docs.append({"_id": "m1", "pool_id": pid, "user_id": uid})
     tok = create_token(uid)
     assert c.get("/me", headers={"Authorization": f"Bearer {tok}"}).status_code == 403
+    import asyncio
+    asyncio.run(db.redis.set("ws_ticket:blocked-tkt", uid, ex=30))
     with pytest.raises(WebSocketDisconnect) as exc:
-        with c.websocket_connect(f"/ws/pools/{pid}/chat?token={tok}") as ws:
+        with c.websocket_connect(f"/ws/pools/{pid}/chat?ticket=blocked-tkt") as ws:
             ws.receive_text()
     assert exc.value.code == 4403

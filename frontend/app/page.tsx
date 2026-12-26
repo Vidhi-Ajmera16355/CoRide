@@ -20,12 +20,13 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-import { api, getToken, PLACES, rupees, setToken } from "@/lib/api";
+import { api, logoutSession, PlaceResult, rupees } from "@/lib/api";
 import AuthCard from "@/components/AuthCard";
 import CreatePoolForm from "@/components/CreatePoolForm";
+import PaymentsPanel from "@/components/PaymentsPanel";
+import PlaceInput from "@/components/PlaceInput";
 import PoolDetail from "@/components/PoolDetail";
 import ProfilePanel from "@/components/ProfilePanel";
-import WalletPanel from "@/components/WalletPanel";
 import {
   Avatar,
   formatTimeShort,
@@ -170,24 +171,22 @@ export default function Home() {
   const [loadingList, setLoadingList] = useState(false);
   const [searching, setSearching] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
-  const [search, setSearch] = useState({ pickup: "Koramangala 4th Block", drop: "KIA Terminal 1", pool_type: "" });
+  const [pickupPlace, setPickupPlace] = useState<PlaceResult | null>(null);
+  const [dropPlace, setDropPlace] = useState<PlaceResult | null>(null);
+  const [poolTypeFilter, setPoolTypeFilter] = useState("");
   const [searched, setSearched] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [phoneInput, setPhoneInput] = useState("");
+  const [savingPhone, setSavingPhone] = useState(false);
   const [kycOpen, setKycOpen] = useState(false);
   const [kycForm, setKycForm] = useState({ gender: "FEMALE", document_type: "GOVT_ID", document_data: "" });
   const detailRef = useRef<HTMLDivElement>(null);
   const toast = useToast();
 
   const loadMe = useCallback(async () => {
-    if (!getToken()) {
-      setMe(null);
-      setReady(true);
-      return;
-    }
     try {
-      setMe(await api("/me"));
+      setMe(await api("/me", { retryAuth: true }));
     } catch {
-      setToken(null);
       setMe(null);
     }
     setReady(true);
@@ -218,13 +217,17 @@ export default function Home() {
   }, [loadPools]);
 
   const runSearch = async (overrideType?: string) => {
-    const ptype = overrideType !== undefined ? overrideType : search.pool_type;
+    if (!pickupPlace || !dropPlace) {
+      toast.error("Select pickup and drop", "Search and select real places first.");
+      return;
+    }
+    const ptype = overrideType !== undefined ? overrideType : poolTypeFilter;
     setSearching(true);
     try {
       const res = await api("/pools/search", {
         body: {
-          pickup: PLACES[search.pickup],
-          drop: PLACES[search.drop],
+          pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
+          drop: { lat: dropPlace.lat, lng: dropPlace.lng },
           pool_type: ptype || null,
         },
       });
@@ -236,6 +239,20 @@ export default function Home() {
       toast.error("Search failed", e.message);
     } finally {
       setSearching(false);
+    }
+  };
+
+  const savePhone = async () => {
+    setSavingPhone(true);
+    try {
+      await api("/me", { method: "PATCH", body: { phone: phoneInput } });
+      toast.success("Phone saved", "Encrypted and visible only to confirmed co-riders.");
+      setPhoneInput("");
+      await loadMe();
+    } catch (e: any) {
+      toast.error("Invalid phone", e.message);
+    } finally {
+      setSavingPhone(false);
     }
   };
 
@@ -295,7 +312,7 @@ export default function Home() {
     { key: "browse", label: "Discover", Icon: Compass, count: pools.length },
     { key: "mine", label: "My Rides", Icon: Users, count: mine.length },
     { key: "create", label: "Host", Icon: Plus },
-    { key: "wallet", label: "Wallet", Icon: Wallet },
+    { key: "wallet", label: "Payments", Icon: Wallet },
     { key: "profile", label: "Profile", Icon: User },
   ];
 
@@ -390,8 +407,8 @@ export default function Home() {
             <button
               className="btn-ghost h-9 w-9 rounded-full p-0"
               title="Sign out"
-              onClick={() => {
-                setToken(null);
+              onClick={async () => {
+                await logoutSession();
                 setMe(null);
                 setSelected(null);
                 toast.info("Signed out");
@@ -418,6 +435,36 @@ export default function Home() {
             </button>
           ))}
         </div>
+
+        {/* Phone Collection Onboarding Banner (after Google Signup) */}
+        <AnimatePresence>
+          {me.needs_phone && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, height: 0 }}
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-brand-200 bg-brand-50/70 p-4 shadow-sm"
+            >
+              <div>
+                <div className="text-sm font-bold text-ink-900">Add your phone number</div>
+                <div className="text-xs text-slate-600">
+                  Stored encrypted and shared only with confirmed riders/drivers on your trips.
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  className="input w-48 bg-white text-xs"
+                  placeholder="+91 98765 43210"
+                  value={phoneInput}
+                  onChange={(e) => setPhoneInput(e.target.value)}
+                />
+                <button disabled={savingPhone || !phoneInput.trim()} onClick={savePhone} className="btn-primary py-1.5 text-xs">
+                  {savingPhone ? "Saving..." : "Save phone"}
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* KYC Verification Banner */}
         <AnimatePresence>
@@ -542,7 +589,7 @@ export default function Home() {
             ) : tab === "profile" ? (
               <ProfilePanel me={me} onSaved={loadMe} />
             ) : tab === "wallet" ? (
-              <WalletPanel
+              <PaymentsPanel
                 onOpenPool={(id) => {
                   setTab("mine");
                   selectPool(id);
@@ -568,28 +615,16 @@ export default function Home() {
 
                     <div className="flex items-center gap-2">
                       <div className="grid flex-1 gap-2 sm:grid-cols-2">
-                        <select
-                          className="input text-xs font-medium"
-                          value={search.pickup}
-                          onChange={(e) => setSearch({ ...search, pickup: e.target.value })}
-                        >
-                          {Object.keys(PLACES).map((k) => (
-                            <option key={k}>{k}</option>
-                          ))}
-                        </select>
-                        <select
-                          className="input text-xs font-medium"
-                          value={search.drop}
-                          onChange={(e) => setSearch({ ...search, drop: e.target.value })}
-                        >
-                          {Object.keys(PLACES).map((k) => (
-                            <option key={k}>{k}</option>
-                          ))}
-                        </select>
+                        <PlaceInput value={pickupPlace} onChange={setPickupPlace} allowCurrentLocation placeholder="Pickup..." />
+                        <PlaceInput value={dropPlace} onChange={setDropPlace} placeholder="Destination..." />
                       </div>
                       <motion.button
                         whileTap={{ rotate: 180, scale: 0.9 }}
-                        onClick={() => setSearch((s) => ({ ...s, pickup: s.drop, drop: s.pickup }))}
+                        onClick={() => {
+                          const p = pickupPlace;
+                          setPickupPlace(dropPlace);
+                          setDropPlace(p);
+                        }}
                         className="btn-ghost h-9 w-9 shrink-0 rounded-xl p-0"
                         title="Swap pickup and drop"
                       >
@@ -599,12 +634,12 @@ export default function Home() {
 
                     <div className="nice-scroll flex gap-1.5 overflow-x-auto pb-0.5">
                       {POOL_TYPE_FILTERS.map((f) => {
-                        const active = search.pool_type === f.value;
+                        const active = poolTypeFilter === f.value;
                         return (
                           <button
                             key={f.value}
                             onClick={() => {
-                              setSearch((s) => ({ ...s, pool_type: f.value }));
+                              setPoolTypeFilter(f.value);
                               if (searched) runSearch(f.value);
                             }}
                             className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-bold transition ${

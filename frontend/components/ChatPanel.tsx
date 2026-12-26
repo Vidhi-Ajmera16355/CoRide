@@ -18,7 +18,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { api, getToken, WS_URL } from "@/lib/api";
+import { api, getWsTicket, WS_URL } from "@/lib/api";
 import { Avatar, formatTimeShort } from "./ui";
 
 type ChatMsg = {
@@ -134,16 +134,21 @@ export default function ChatPanel({
       if (pingTimerRef.current) clearInterval(pingTimerRef.current);
     };
 
-    const connect = () => {
+    const connect = async () => {
       if (disposed) return;
-      const token = getToken();
-      if (!token) {
-        setState("denied");
-        setDenyReason("Sign in required for chat");
+      setState("connecting");
+      let ticket = "";
+      try {
+        ticket = await getWsTicket();
+      } catch {
+        if (!disposed) {
+          setState("denied");
+          setDenyReason("Sign in required for chat");
+        }
         return;
       }
-      setState("connecting");
-      const sock = new WebSocket(`${WS_URL}/ws/pools/${poolId}/chat?token=${encodeURIComponent(token)}`);
+      if (disposed) return;
+      const sock = new WebSocket(`${WS_URL}/ws/pools/${poolId}/chat?ticket=${encodeURIComponent(ticket)}`);
       ws.current = sock;
 
       sock.onopen = () => {

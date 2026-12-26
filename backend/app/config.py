@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import os
 from pathlib import Path
 
@@ -36,6 +38,14 @@ def _require_jwt_secret() -> str:
     return secret
 
 
+def _derive_fernet_key(jwt_secret: str) -> bytes:
+    explicit = os.getenv("PHONE_ENCRYPTION_KEY", "").strip()
+    if explicit:
+        return explicit.encode()
+    digest = hashlib.sha256(f"coride-phone-key:{jwt_secret}".encode()).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
 class Settings:
     def __init__(self) -> None:
         self.mongodb_url: str = _require_mongodb_url()
@@ -46,7 +56,15 @@ class Settings:
         self.redis_url: str = os.getenv("REDIS_URL", "").strip() or "memory://"
         self.jwt_secret: str = _require_jwt_secret()
         self.jwt_algorithm: str = "HS256"
-        self.jwt_expiry_minutes: int = int(os.getenv("JWT_EXPIRY_MINUTES", "120"))
+        self.access_expiry_minutes: int = int(os.getenv("ACCESS_EXPIRY_MINUTES", "30"))
+        self.refresh_expiry_days: int = int(os.getenv("REFRESH_EXPIRY_DAYS", "14"))
+        self.phone_encryption_key: bytes = _derive_fernet_key(self.jwt_secret)
+        self.google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+        self.google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+        self.cookie_secure: bool = os.getenv("COOKIE_SECURE", "false").lower() in (
+            "1", "true", "yes", "on",
+        )
+        self.cookie_samesite: str = os.getenv("COOKIE_SAMESITE", "lax").strip() or "lax"
         self.cors_origins: list[str] = [
             o.strip()
             for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
@@ -60,7 +78,6 @@ class Settings:
         self.h3_resolution: int = 7
         self.h3_k: int = 3
         self.seat_lock_ttl_ms: int = 5000
-        self.platform_fee_bps: int = 500  # 5% of each seat fare, in basis points
 
 
 settings = Settings()

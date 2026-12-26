@@ -1,4 +1,4 @@
-"""Redis-backed fixed-window rate limiter (works with real Redis and InMemoryRedis)."""
+"""Redis-backed fixed-window rate limiter (IP-keyed; never trusts unverified auth headers)."""
 from fastapi import HTTPException, Request
 
 from . import db
@@ -8,10 +8,9 @@ def rate_limit(scope: str, limit: int, window_secs: int = 60):
     async def _limiter(request: Request) -> None:
         if db.redis is None:
             return
-        client_ip = request.client.host if request.client else "unknown"
-        auth = request.headers.get("authorization", "")
-        ident = f"tok:{auth[-16:]}" if auth.startswith("Bearer ") and len(auth) > 20 else f"ip:{client_ip}"
-        key = f"rl:{scope}:{ident}"
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        client_ip = forwarded or (request.client.host if request.client else "unknown")
+        key = f"rl:{scope}:ip:{client_ip}"
         try:
             count = await db.redis.incr(key)
             if count == 1:
@@ -25,7 +24,6 @@ def rate_limit(scope: str, limit: int, window_secs: int = 60):
         except HTTPException:
             raise
         except Exception:
-            # Never block legitimate traffic if Redis counter transiently errors
             return
 
     return _limiter

@@ -14,8 +14,9 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react";
-import { api, getToken, PLACES, rupees, setToken } from "@/lib/api";
+import { api, logoutSession, PlaceResult, rupees } from "@/lib/api";
 import AuthCard from "@/components/AuthCard";
+import PlaceInput from "@/components/PlaceInput";
 import PoolDetail from "@/components/PoolDetail";
 import ProfilePanel from "@/components/ProfilePanel";
 import { Avatar, formatTimeShort, policyMeta, relativeDeparture, SeatDots, statusMeta } from "@/components/ui";
@@ -34,11 +35,11 @@ export default function DriverDashboard() {
   const [rides, setRides] = useState<any[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [pickupPlace, setPickupPlace] = useState<PlaceResult | null>(null);
+  const [dropPlace, setDropPlace] = useState<PlaceResult | null>(null);
   const [f, setF] = useState({
     pool_type: "CITY_CORRIDOR",
     gender_policy: "OPEN",
-    pickup: "Indiranagar 100ft Road",
-    drop: "KIA Terminal 1",
     hours: 2,
     seats: 3,
     pricePerSeat: 250,
@@ -47,15 +48,9 @@ export default function DriverDashboard() {
   const toast = useToast();
 
   const loadMe = useCallback(async () => {
-    if (!getToken()) {
-      setMe(null);
-      setReady(true);
-      return;
-    }
     try {
-      setMe(await api("/me"));
+      setMe(await api("/me", { retryAuth: true }));
     } catch {
-      setToken(null);
       setMe(null);
     }
     setReady(true);
@@ -89,6 +84,10 @@ export default function DriverDashboard() {
 
   const postRide = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!pickupPlace || !dropPlace) {
+      toast.error("Select pickup and destination", "Search and pick real locations first.");
+      return;
+    }
     setBusy(true);
     const start = new Date(Date.now() + f.hours * 3600_000);
     try {
@@ -97,10 +96,10 @@ export default function DriverDashboard() {
           ride_mode: "DRIVER_RIDE",
           pool_type: f.pool_type,
           gender_policy: f.gender_policy,
-          pickup_neighborhood: f.pickup,
-          drop_neighborhood: f.drop,
-          pickup: PLACES[f.pickup],
-          drop: PLACES[f.drop],
+          pickup_neighborhood: pickupPlace.name.split(",")[0],
+          drop_neighborhood: dropPlace.name.split(",")[0],
+          pickup: { lat: pickupPlace.lat, lng: pickupPlace.lng },
+          drop: { lat: dropPlace.lat, lng: dropPlace.lng },
           window_start: start.toISOString(),
           window_end: new Date(start.getTime() + 45 * 60_000).toISOString(),
           max_seats: Number(f.seats),
@@ -159,8 +158,8 @@ export default function DriverDashboard() {
             </div>
             <button
               className="btn-ghost h-9 w-9 rounded-full p-0"
-              onClick={() => {
-                setToken(null);
+              onClick={async () => {
+                await logoutSession();
                 setMe(null);
               }}
               title="Sign out"
@@ -265,28 +264,16 @@ export default function DriverDashboard() {
 
                   <div className="flex items-center gap-2">
                     <div className="grid flex-1 grid-cols-2 gap-2">
-                      <select
-                        className="input text-xs"
-                        value={f.pickup}
-                        onChange={(e) => setF({ ...f, pickup: e.target.value })}
-                      >
-                        {Object.keys(PLACES).map((k) => (
-                          <option key={k}>{k}</option>
-                        ))}
-                      </select>
-                      <select
-                        className="input text-xs"
-                        value={f.drop}
-                        onChange={(e) => setF({ ...f, drop: e.target.value })}
-                      >
-                        {Object.keys(PLACES).map((k) => (
-                          <option key={k}>{k}</option>
-                        ))}
-                      </select>
+                      <PlaceInput value={pickupPlace} onChange={setPickupPlace} allowCurrentLocation placeholder="Pickup..." />
+                      <PlaceInput value={dropPlace} onChange={setDropPlace} placeholder="Destination..." />
                     </div>
                     <button
                       type="button"
-                      onClick={() => setF((s) => ({ ...s, pickup: s.drop, drop: s.pickup }))}
+                      onClick={() => {
+                        const p = pickupPlace;
+                        setPickupPlace(dropPlace);
+                        setDropPlace(p);
+                      }}
                       className="btn-ghost h-9 w-9 shrink-0 rounded-xl p-0"
                     >
                       <ArrowLeftRight size={13} />

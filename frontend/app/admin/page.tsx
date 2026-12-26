@@ -15,7 +15,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api, getToken, rupees, setToken } from "@/lib/api";
+import { api, logoutSession, rupees } from "@/lib/api";
 import AuthCard from "@/components/AuthCard";
 import { Avatar, formatDateShort, formatTimeShort, statusMeta } from "@/components/ui";
 import { useToast } from "@/components/Toast";
@@ -34,15 +34,9 @@ export default function AdminDashboard() {
   const toast = useToast();
 
   const loadMe = useCallback(async () => {
-    if (!getToken()) {
-      setMe(null);
-      setReady(true);
-      return;
-    }
     try {
-      setMe(await api("/me"));
+      setMe(await api("/me", { retryAuth: true }));
     } catch {
-      setToken(null);
       setMe(null);
     }
     setReady(true);
@@ -163,8 +157,8 @@ export default function AdminDashboard() {
             </button>
             <button
               className="btn-ghost h-9 w-9 rounded-full p-0"
-              onClick={() => {
-                setToken(null);
+              onClick={async () => {
+                await logoutSession();
                 setMe(null);
               }}
               title="Sign out"

@@ -8,11 +8,13 @@
     "start": "next start -p 3000"
   },
   "dependencies": {
+    "@types/qrcode": "^1.5.6",
     "framer-motion": "^11.15.0",
     "h3-js": "4.1.0",
     "leaflet": "1.9.4",
     "lucide-react": "0.441.0",
     "next": "14.2.15",
+    "qrcode": "^1.5.4",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },
